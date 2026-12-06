@@ -1,6 +1,9 @@
 # binary
 /slac
 
+# test coverage (make test)
+/coverage.out
+
 # secrets
 .env
 

@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write # Codecov に OIDC で認証する（トークンを secret に置かない）
 
 jobs:
   check:
@@ -20,3 +21,9 @@ jobs:
             go.sum
             go.tool.sum
       - run: make check
+      - uses: codecov/codecov-action@v7
+        with:
+          use_oidc: true
+          files: ./coverage.out
+          disable_search: true
+          fail_ci_if_error: true

@@ -1,4 +1,4 @@
-.PHONY: install build check generate fmt lint lint-fix test launchd-install launchd-uninstall start stop restart status logs clear-logs help
+.PHONY: install build check generate fmt lint lint-fix test cover launchd-install launchd-uninstall start stop restart status logs clear-logs help
 .DEFAULT_GOAL := help
 
 # 自分の環境の値（WORKDIR、ENV_FILE など）は local.mk に書く
@@ -39,8 +39,11 @@ lint: ## Lint with golangci-lint
 lint-fix: ## Lint with golangci-lint and fix
 	$(GOLANGCI_LINT) run -v --fix
 
-test: ## Test
-	go test -race ./...
+test: ## Test and write the coverage to coverage.out
+	go test -race -coverprofile=coverage.out -covermode=atomic ./...
+
+cover: test ## Test and show the coverage per function
+	go tool cover -func=coverage.out
 
 ##@ Run in the background (launchd)
 
