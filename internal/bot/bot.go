@@ -29,6 +29,8 @@ type Message struct {
 type Poster interface {
 	// React は、channel の ts の投稿にリアクション name を付ける。
 	React(ctx context.Context, channel, ts, name string) error
+	// Unreact は、channel の ts の投稿から、Bot が付けたリアクション name を外す。
+	Unreact(ctx context.Context, channel, ts, name string) error
 	// SetStatus は、channel の threadTS のスレッドに作業中の印を出す。status が空なら消す。Bot がスレッドに投稿しても消える。
 	SetStatus(ctx context.Context, channel, threadTS, status string) error
 	// StartStream は、channel の threadTS のスレッドに、あとから書き足せる回答のメッセージを tasks で始める。
@@ -98,6 +100,9 @@ func (b *Bot) Handle(ctx context.Context, m Message) {
 
 	if err := b.poster.React(ctx, m.Channel, m.TS, b.cfg.Reaction); err != nil {
 		slog.Warn("リアクションを付けられませんでした", "channel", m.Channel, "ts", m.TS, "reaction", b.cfg.Reaction, "err", err)
+	} else {
+		// 答え終わったら外す。連続で質問した時に残ったリアクションが「答えていない」の印になる。
+		defer b.unreact(ctx, m.Channel, m.TS)
 	}
 
 	// 同じスレッドの2通目を1通目と同時に動かすと、2通目は1通目の会話を見つけられないか、同じ記録に混ざって書くので、ロックの中で聞く。
@@ -133,6 +138,13 @@ func (b *Bot) Handle(ctx context.Context, m Message) {
 	if !p.finish(ctx, reply, err == nil) {
 		// ツールを使わなかったときと、回答のメッセージに書けなかったときだけ、ふつうに投稿する。
 		b.post(ctx, m.Channel, thread, reply)
+	}
+}
+
+// unreact は、受け付けたときに付けたリアクションを外す。失敗しても回答は出せているので、ログだけ出す。
+func (b *Bot) unreact(ctx context.Context, channel, ts string) {
+	if err := b.poster.Unreact(ctx, channel, ts, b.cfg.Reaction); err != nil && ctx.Err() == nil {
+		slog.Warn("リアクションを外せませんでした", "channel", channel, "ts", ts, "reaction", b.cfg.Reaction, "err", err)
 	}
 }
 

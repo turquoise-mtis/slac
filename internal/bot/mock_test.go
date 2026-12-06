@@ -30,6 +30,9 @@ var _ Poster = &PosterMock{}
 //			StartStreamFunc: func(ctx context.Context, channel string, threadTS string, recipient string, tasks []Task) (Stream, error) {
 //				panic("mock out the StartStream method")
 //			},
+//			UnreactFunc: func(ctx context.Context, channel string, ts string, name string) error {
+//				panic("mock out the Unreact method")
+//			},
 //		}
 //
 //		// use mockedPoster in code that requires Poster
@@ -48,6 +51,9 @@ type PosterMock struct {
 
 	// StartStreamFunc mocks the StartStream method.
 	StartStreamFunc func(ctx context.Context, channel string, threadTS string, recipient string, tasks []Task) (Stream, error)
+
+	// UnreactFunc mocks the Unreact method.
+	UnreactFunc func(ctx context.Context, channel string, ts string, name string) error
 
 	// calls tracks calls to the methods.
 	calls struct {
@@ -97,11 +103,23 @@ type PosterMock struct {
 			// Tasks is the tasks argument value.
 			Tasks []Task
 		}
+		// Unreact holds details about calls to the Unreact method.
+		Unreact []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Channel is the channel argument value.
+			Channel string
+			// Ts is the ts argument value.
+			Ts string
+			// Name is the name argument value.
+			Name string
+		}
 	}
 	lockPost        sync.RWMutex
 	lockReact       sync.RWMutex
 	lockSetStatus   sync.RWMutex
 	lockStartStream sync.RWMutex
+	lockUnreact     sync.RWMutex
 }
 
 // Post calls PostFunc.
@@ -281,6 +299,50 @@ func (mock *PosterMock) StartStreamCalls() []struct {
 	mock.lockStartStream.RLock()
 	calls = mock.calls.StartStream
 	mock.lockStartStream.RUnlock()
+	return calls
+}
+
+// Unreact calls UnreactFunc.
+func (mock *PosterMock) Unreact(ctx context.Context, channel string, ts string, name string) error {
+	if mock.UnreactFunc == nil {
+		panic("PosterMock.UnreactFunc: method is nil but Poster.Unreact was just called")
+	}
+	callInfo := struct {
+		Ctx     context.Context
+		Channel string
+		Ts      string
+		Name    string
+	}{
+		Ctx:     ctx,
+		Channel: channel,
+		Ts:      ts,
+		Name:    name,
+	}
+	mock.lockUnreact.Lock()
+	mock.calls.Unreact = append(mock.calls.Unreact, callInfo)
+	mock.lockUnreact.Unlock()
+	return mock.UnreactFunc(ctx, channel, ts, name)
+}
+
+// UnreactCalls gets all the calls that were made to Unreact.
+// Check the length with:
+//
+//	len(mockedPoster.UnreactCalls())
+func (mock *PosterMock) UnreactCalls() []struct {
+	Ctx     context.Context
+	Channel string
+	Ts      string
+	Name    string
+} {
+	var calls []struct {
+		Ctx     context.Context
+		Channel string
+		Ts      string
+		Name    string
+	}
+	mock.lockUnreact.RLock()
+	calls = mock.calls.Unreact
+	mock.lockUnreact.RUnlock()
 	return calls
 }
 

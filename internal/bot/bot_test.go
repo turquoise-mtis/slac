@@ -18,6 +18,7 @@ var testConfig = Config{Owner: "UOWNER", BotID: "UBOT", Timeout: 10 * time.Minut
 func newPoster(stream *StreamMock) *PosterMock {
 	return &PosterMock{
 		ReactFunc:     func(context.Context, string, string, string) error { return nil },
+		UnreactFunc:   func(context.Context, string, string, string) error { return nil },
 		PostFunc:      func(context.Context, string, string, string) error { return nil },
 		SetStatusFunc: func(context.Context, string, string, string) error { return nil },
 		StartStreamFunc: func(context.Context, string, string, string, []Task) (Stream, error) {
@@ -51,6 +52,15 @@ type reaction struct{ Channel, TS, Name string }
 func reactionsOf(p *PosterMock) []reaction {
 	var got []reaction
 	for _, c := range p.ReactCalls() {
+		got = append(got, reaction{c.Channel, c.Ts, c.Name})
+	}
+	return got
+}
+
+// unreactionsOf は、外したリアクションを、外した順に返す。
+func unreactionsOf(p *PosterMock) []reaction {
+	var got []reaction
+	for _, c := range p.UnreactCalls() {
 		got = append(got, reaction{c.Channel, c.Ts, c.Name})
 	}
 	return got
@@ -128,6 +138,33 @@ func TestHandle(t *testing.T) {
 
 		if diff := cmp.Diff([]reaction{{"D1", "2.0", "hourglass"}}, reactionsOf(poster)); diff != "" {
 			t.Errorf("リアクション (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("回答を投稿した後に、付けたリアクションを外す", func(t *testing.T) {
+		poster := newPoster(newStream())
+		var order []string
+		poster.PostFunc = func(context.Context, string, string, string) error { order = append(order, "Post"); return nil }
+		poster.UnreactFunc = func(context.Context, string, string, string) error { order = append(order, "Unreact"); return nil }
+
+		New(testConfig, poster, newAsker("答えです", nil)).Handle(t.Context(), Message{Channel: "D1", TS: "2.0", User: "UOWNER", Text: "質問"})
+
+		if diff := cmp.Diff([]string{"Post", "Unreact"}, order); diff != "" {
+			t.Errorf("投稿とリアクションを外した順 (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]reaction{{"D1", "2.0", "eyes"}}, unreactionsOf(poster)); diff != "" {
+			t.Errorf("外したリアクション (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("リアクションを付けられなければ、外そうとしない", func(t *testing.T) {
+		poster := newPoster(newStream())
+		poster.ReactFunc = func(context.Context, string, string, string) error { return errors.New("already_reacted") }
+
+		New(testConfig, poster, newAsker("答えです", nil)).Handle(t.Context(), Message{Channel: "D1", TS: "2.0", User: "UOWNER", Text: "質問"})
+
+		if got := unreactionsOf(poster); len(got) != 0 {
+			t.Errorf("外したリアクション = %v, want なし", got)
 		}
 	})
 

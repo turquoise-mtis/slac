@@ -15,6 +15,11 @@ func (c *Conn) React(ctx context.Context, channel, ts, name string) error {
 	return c.api.AddReactionContext(ctx, name, slack.NewRefToMessage(channel, ts))
 }
 
+// Unreact は、channel の ts の投稿から、Bot が付けたリアクション name を外す。
+func (c *Conn) Unreact(ctx context.Context, channel, ts, name string) error {
+	return c.api.RemoveReactionContext(ctx, name, slack.NewRefToMessage(channel, ts))
+}
+
 // SetStatus は、assistant.threads.setStatus で、channel の threadTS のスレッドに作業中の印を出す。status が空なら消す。
 func (c *Conn) SetStatus(ctx context.Context, channel, threadTS, status string) error {
 	return c.api.SetAssistantThreadsStatusContext(ctx, slack.AssistantThreadsSetStatusParameters{
