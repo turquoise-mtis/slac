@@ -21,7 +21,7 @@ func main() {
 
 	cfg, err := config.Load(ctx)
 	if err != nil {
-		fail(false, "設定を読めませんでした。.env を確かめてください", "err", err)
+		exit("設定を読めませんでした。.env を確かめてください", "err", err)
 	}
 
 	// claude に引き継ぐ前に消す。
@@ -32,13 +32,16 @@ func main() {
 	}
 
 	conn := slackio.New(cfg.SlackAppToken, cfg.SlackBotToken)
-	botID, err := conn.BotUserID(ctx)
+	botID, err := conn.AuthTest(ctx)
 	if err != nil {
 		// トークンの誤りは直すまで同じなので起動し直さない。ネットワークの失敗（起動直後でまだつながっていないなど）は起動し直す。
-		fail(!slackio.Rejected(err), "auth.test に失敗しました。SLACK_BOT_TOKEN とネットワークを確かめてください", "err", err)
+		if slackio.IsRejected(err) {
+			exit("auth.test に失敗しました。SLACK_BOT_TOKEN を確かめてください", "err", err)
+		}
+		exitToRetry("auth.test に失敗しました。ネットワークを確かめてください。起動し直します", "err", err)
 	}
 	if botID == cfg.OwnerID {
-		fail(false, "SLACK_OWNER_ID が Bot 自身の ID です。自分のメンバー ID を設定してください", "owner_id", cfg.OwnerID)
+		exit("SLACK_OWNER_ID が Bot 自身の ID です。自分のメンバー ID を設定してください", "owner_id", cfg.OwnerID)
 	}
 
 	asker, err := claude.New(claude.Options{
@@ -47,26 +50,29 @@ func main() {
 		DisallowedTools: cfg.Claude.DisallowedTools,
 	})
 	if err != nil {
-		fail(false, "SLAC_CLAUDE_ARGS を確かめてください", "err", err)
+		exit("SLAC_CLAUDE_ARGS を確かめてください", "err", err)
 	}
-	b := bot.New(bot.Config{Owner: cfg.OwnerID, BotID: botID, Timeout: cfg.Claude.Timeout}, conn, asker)
 
-	slog.Info("起動しました", "bot_user_id", botID, "owner_id", cfg.OwnerID,
+	b := bot.New(bot.Config{Owner: cfg.OwnerID, BotID: botID, Timeout: cfg.Claude.Timeout, Reaction: cfg.Reaction}, conn, asker)
+	slog.Info("起動しました", "bot_user_id", botID, "owner_id", cfg.OwnerID, "reaction", cfg.Reaction,
 		"claude_timeout", cfg.Claude.Timeout, "claude_args", cfg.Claude.Args, "disallowed_tools", cfg.Claude.DisallowedTools)
+
 	err = conn.Run(ctx, b.Handle)
 	if ctx.Err() == nil {
 		// Run が自分から戻るのは、トークンが無効など、張り直しても無駄なときだけ。
-		fail(false, "Slack に接続できませんでした。SLACK_APP_TOKEN を確かめてください", "err", err)
+		exit("Slack に接続できませんでした。SLACK_APP_TOKEN を確かめてください", "err", err)
 	}
 	slog.Info("止めました")
 }
 
-// fail は、msg をログに出して終わる。
-// retry なら終了コード1で終わり、起動し直させる（ネットワークの失敗など、時間をおけば直りうるとき）。
-func fail(retry bool, msg string, args ...any) {
+// exit は、msg をログに出し、終了コード0で終わる。設定の誤りなど、直すまで同じ失敗になるときに使う（launchd は起動し直さない）。
+func exit(msg string, args ...any) {
 	slog.Error(msg, args...)
-	if retry {
-		os.Exit(1)
-	}
 	os.Exit(0)
+}
+
+// exitToRetry は、msg をログに出し、終了コード1で終わる。ネットワークの失敗など、時間をおけば直りうるときに使う（launchd が起動し直す）。
+func exitToRetry(msg string, args ...any) {
+	slog.Error(msg, args...)
+	os.Exit(1)
 }

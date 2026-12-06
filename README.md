@@ -51,11 +51,11 @@ slac 自身で試すなら、slac のディレクトリで (source .env && go ru
 ## How to use
 
 - DM なら slac の Messages タブから、チャンネルなら Bot を招待して @slac を付けて質問します。
-- 受け付けると :eyes: が付き、終わるとスレッドに回答が出ます。claude は1本ずつ動くので、前の質問の間は待ちます。
+- 受け付けると :eyes:（SLAC_REACTION で変えられます）が付き、スレッドに作業中の印（slac is working）が出ます。claude がツールを使うと、スレッドの回答のメッセージに、使ったツールがカードで並びます。カードに出るのは、ツールの名前と、Bash の説明（claude が付ける description）、Read・Edit・Write のファイルのパス（起動したディレクトリの下はそこから、ホームの下は ~/ から）だけで、コマンドやファイルの中身は出ません。6回目からは「Other tools (N)」の1枚にまとまり、開くと使ったツールが並びます。終わると、その下に回答が出て、:eyes: は外れます。ツールを使わなかったときは、回答だけが出ます。claude は1本ずつ動くので、前の質問の間は待ちます。
 - 続きは同じスレッドに送ります（チャンネルのスレッドでは毎回 @slac を付けます）。新しい話題はスレッドの外に送ります。
-- 上限（既定は10分）までに終わらない質問は止めて、エラーを返します。同じスレッドに返信すれば、止めたところから続けられます。11,000字を超える回答は末尾を切り、「（長いので切りました）」と付けて投稿します。投稿に失敗したときは「エラー：回答を投稿できませんでした（理由）」が出ます。
-- DM しても :eyes: が付かないときは、起動時のログの owner_id が自分のメンバー ID かを確かめます。同じスレッドでエラーが続くなら、スレッドの外で聞き直します。
-- 止めるときは Ctrl+C を押します。答えている途中の質問と、順番を待っている質問には、回答が出ません（:eyes: だけ残ります）。起動し直しても、スレッドに返信すれば続きとして答えます。
+- 上限（既定は10分）までに終わらない質問は止めて、エラーを返します。同じスレッドに返信すれば、止めたところから続けられます。11,000字を超える回答は末尾を切り、「(truncated because it was too long)」と付けて投稿します。投稿に失敗したときは「Error: could not post the answer (理由)」が出ます。
+- DM しても :eyes: が付かず、回答も出ないときは、起動時のログの owner_id が自分のメンバー ID かを確かめます。同じスレッドでエラーが続くなら、スレッドの外で聞き直します。
+- 止めるときは Ctrl+C を押します。答えている途中の質問と、順番を待っている質問には、回答が出ません（:eyes: が付いたまま残ります）。起動し直しても、スレッドに返信すれば続きとして答えます。
 
 ## Configuration
 
@@ -66,8 +66,9 @@ slac 自身で試すなら、slac のディレクトリで (source .env && go ru
 | SLACK_APP_TOKEN | ○ | | App-Level Token（xapp-） |
 | SLACK_BOT_TOKEN | ○ | | Bot User OAuth Token（xoxb-） |
 | SLACK_OWNER_ID | ○ | | 答える相手のメンバー ID（U…） |
+| SLAC_REACTION | | eyes | 受け付けた投稿に付けるリアクションの絵文字の名前（hourglass など）。:eyes: のようにコロンで囲んでもよい |
 | SLAC_CLAUDE_TIMEOUT | | 10m | claude 1回の上限。15m、90s のように書く |
-| SLAC_CLAUDE_ARGS | | なし | claude に足す引数をカンマ区切りで（例：--model,opus）。slac が付ける -p、--output-format、--disallowedTools、--permission-prompts、--append-system-prompt、--resume、--session-id など、会話の扱いを変える --continue、--fork-session、--no-session-persistence を書くと起動しない |
+| SLAC_CLAUDE_ARGS | | なし | claude に足す引数をカンマ区切りで（例：--model,opus）。slac が付ける -p、--output-format、--input-format、--disallowedTools、--permission-prompts、--append-system-prompt、--resume、--session-id など、会話の扱いを変える --continue、--fork-session、--no-session-persistence を書くと起動しない |
 | SLAC_DISALLOWED_TOOLS | | なし | 拒否するツールをカンマ区切りで。Slack コネクタの送るツールは、書かなくても常に拒否する |
 
 一覧はカンマで区切るので、カンマを含む値（長い文など）は SLAC_CLAUDE_ARGS では渡せません。
@@ -88,17 +89,18 @@ Slack コネクタの送るツールを使わせないのは、ループを防�
 | しないこと | 起きうること |
 |---|---|
 | 回答の中身の確認 | 回答に <!here> や <!channel> が入ると、チャンネルの全員に通知が飛びうる。claude が読んだ .env などの秘密も、そのまま投稿する |
-| 読み書きと実行の制限 | deny やサンドボックスで止めていない操作は、モード（auto など）が許せば行われる。起動したディレクトリの外のファイルも読みうる。書き換えやコマンドの途中経過は Slack からは見えないので、頼んだ後は git status などで確かめる |
+| 読み書きと実行の制限 | deny やサンドボックスで止めていない操作は、モード（auto など）が許せば行われる。起動したディレクトリの外のファイルも読みうる。Slack に出るのはツールの名前と、Bash の説明、ファイルのパスだけで、書き換えやコマンドの中身は見えないので、頼んだ後は git status などで確かめる。Bash の説明は claude が書く文で、実際のコマンドと合っているとは限らない |
 | Bot 専用の claude の設定 | ~/.claude と、起動したディレクトリの CLAUDE.md、.claude/settings.json、.mcp.json がそのまま効く。フックのコマンドは信頼の確認なしに走り、.mcp.json の MCP サーバーも確認なしにつながる。 |
-| ログインや版の事前の確認 | ログイン切れは、質問して初めて「エラー：」で分かる。claude の版が変わってフラグが効かなくなっても、気づかない |
+| ログインや版の事前の確認 | ログイン切れは、質問して初めて「Error:」で分かる。claude の版が変わってフラグが効かなくなっても、気づかない |
 | 追加課金の停止 | usage credits がオンだと、上限の後は追加課金になりうる |
+| 途中経過をすべて出す | ツールのカードは1つの回答に6枚まで（6枚目は「Other tools (N)」で、開くと最初の30回分が並ぶ）。カードの見出しは100字で切る。カードを出し始めてから10分を過ぎると、Slack がメッセージを打ち切るので、回答はふつうの投稿で出る。「Other tools」の行が多く、回答がとても長いときも、Slack がカードの下に足すのを断るので、回答はふつうの投稿で出る |
 | 会話の保存と常駐 | スレッドの続きを答えられるのは、claude が会話の記録を残している間だけ（cleanupPeriodDays、既定は30日）。消えた後の返信は、新しい会話として答える。ターミナルで動かすと、ターミナルを閉じたときに止まる（常駐は launchd で）。PC がスリープしている間は答えない |
 
 ## How it works
 
 ```
 起動（main.go）
-  config.Load で設定を読む → slackio.New → BotUserID（auth.test、Web API）で Bot 自身の ID を取る
+  config.Load で設定を読む → slackio.New → AuthTest（auth.test、Web API）で Bot 自身の ID を取る
   → claude.New → bot.New → slackio の Run が Slack へ WebSocket をつなぐ（切れたら張り直す）
 
 Slack ──(WebSocket)────▶ slackio の receive
@@ -106,21 +108,27 @@ Slack ──(WebSocket)────▶ slackio の receive
                            → 一度受けた投稿（channel と ts が同じ）がまた届いたら捨てる → go bot.Handle
                          bot の Handle
                            捨てる判定（オーナー以外、編集したメンション、空の質問）
-                           → :eyes:（Poster.React）→ 全体のロック → スレッドから session ID を決める → システムプロンプトを組み立てる
+                           → :eyes:（Poster.React）→ 全体のロック → スレッドから session ID を決める → 作業中の印（Poster.SetStatus）
+                           → システムプロンプトを組み立てる
                          claude の Ask（bot から見ると Asker）
-                           claude -p --output-format json（新しいスレッドなら --session-id、続きなら --resume。続きの会話がなければ --session-id で始め直す）、質問は stdin、上限で止める
+                           claude -p --output-format stream-json --verbose（新しいスレッドなら --session-id、続きなら --resume。続きの会話がなければ --session-id で始め直す）、質問は stdin、上限で止める
+                           出力のイベントを順に読み、ツールの始めと終わりを bot に知らせる（ツールの入力は、Bash の description と、Read・Edit・Write の file_path だけを読む）
                            システムプロンプトは --append-system-prompt で渡す
+                         bot の progress（ツールを使ったときだけ）
+                           最初のツールで回答のメッセージを始め（Poster.StartStream、chat.startStream）、2秒に1回、タスクを書き足す（chat.appendStream）
                          bot の Handle
-                           Poster.Post（slackio が markdown_text で投稿、Web API）
+                           ツールを使ったなら、タスクの下に回答を足して確定する（chat.appendStream、chat.stopStream）
+                           ツールを使わなかったとき、メッセージに書けなかったときは Poster.Post（slackio が markdown_text で投稿、Web API）
+                           作業中の印を消す → :eyes: を外す（Poster.Unreact）
 ```
 
 | パッケージ | 役目 |
 |---|---|
 | main.go | 設定を読み、部品を作ってつなぐだけ |
 | internal/config | 設定（環境変数の名前を知っているのはここだけ） |
-| internal/slackio | slack-go を使う唯一の場所（接続、受信と変換、投稿、リアクション） |
-| internal/claude | claude -p を起動する唯一の場所（引数、実行、出力の読み取り） |
-| internal/bot | 中核（捨てる判定、スレッドと会話の対応、ロック、システムプロンプト）。Slack も claude も知らず、Poster と Asker だけを見る |
+| internal/slackio | Slack を呼ぶ唯一の場所（接続、受信と変換、投稿、リアクション、作業中の印、回答のストリーミング） |
+| internal/claude | claude -p を起動する唯一の場所（引数、実行、stream-json の読み取り） |
+| internal/bot | 中核（捨てる判定、スレッドと会話の対応、ロック、途中経過のタスク、システムプロンプト）。Slack も claude も知らず、Poster と Asker だけを見る |
 
 システムプロンプト（internal/bot/system-prompt.md）で、Slack のスレッドで答えていること、回答の形（結論を1行目に、長さの目安など）、Slack に送るツールは使えないことを claude に伝えます。あわせて、今のスレッドの channel と thread_ts を伝えるので、claude は Slack の読み取りのツールで、スレッドの前の流れやほかの人の発言を読めます。
 

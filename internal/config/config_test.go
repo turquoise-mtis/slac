@@ -2,75 +2,115 @@ package config
 
 import (
 	"maps"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/sethvargo/go-envconfig/v2"
 )
 
-// TestLoadConfig は、既定の値、上書き、必須の抜け、おかしな上限を確かめる。
-// 環境変数ではなく MapLookuper から読むので、テストを動かすシェルの環境変数には左右されない。
-func TestLoadConfig(t *testing.T) {
-	required := map[string]string{"SLACK_APP_TOKEN": "xapp-1", "SLACK_BOT_TOKEN": "xoxb-1", "SLACK_OWNER_ID": "U1"}
-	with := func(extra map[string]string) envconfig.Lookuper {
-		m := maps.Clone(required)
-		maps.Copy(m, extra)
-		return envconfig.MapLookuper(m)
-	}
+// required は、必須の3つの環境変数。
+var required = map[string]string{"SLACK_APP_TOKEN": "xapp-1", "SLACK_BOT_TOKEN": "xoxb-1", "SLACK_OWNER_ID": "U1"}
 
-	t.Run("既定の値", func(t *testing.T) {
-		cfg, err := load(t.Context(), with(nil))
+// env は、必須の3つに extra を重ねた環境変数を返す。extra の値が nil なら、その環境変数をなくす。
+// 本物の環境変数ではなく MapLookuper から読むので、テストを動かすシェルの環境変数には左右されない。
+func env(extra map[string]*string) envconfig.Lookuper {
+	m := maps.Clone(required)
+	for k, v := range extra {
+		if v == nil {
+			delete(m, k)
+		} else {
+			m[k] = *v
+		}
+	}
+	return envconfig.MapLookuper(m)
+}
+
+func TestLoad(t *testing.T) {
+	t.Run("必須の3つだけなら、リアクションと claude の設定は既定の値になる", func(t *testing.T) {
+		cfg, err := load(t.Context(), env(nil))
+
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.SlackAppToken != "xapp-1" || cfg.SlackBotToken != "xoxb-1" || cfg.OwnerID != "U1" {
-			t.Errorf("tokens = %+v", cfg)
+		want := Config{
+			SlackAppToken: "xapp-1", SlackBotToken: "xoxb-1", OwnerID: "U1", Reaction: "eyes",
+			Claude: Claude{Timeout: 10 * time.Minute},
 		}
-		if cfg.Claude.Timeout != 10*time.Minute || cfg.Claude.Args != nil || cfg.Claude.DisallowedTools != nil {
-			t.Errorf("claude = %+v, want the defaults", cfg.Claude)
+		if diff := cmp.Diff(want, cfg); diff != "" {
+			t.Errorf("設定 (-want +got):\n%s", diff)
 		}
 	})
 
-	t.Run("上書き", func(t *testing.T) {
-		cfg, err := load(t.Context(), with(map[string]string{
-			"SLAC_CLAUDE_TIMEOUT":   "90s",
-			"SLAC_CLAUDE_ARGS":      "--model,opus",
-			"SLAC_DISALLOWED_TOOLS": "Bash,Edit",
+	t.Run("SLAC_ の環境変数で、claude の上限、足す引数、拒否するツールを変えられる", func(t *testing.T) {
+		cfg, err := load(t.Context(), env(map[string]*string{
+			"SLAC_CLAUDE_TIMEOUT":   new("90s"),
+			"SLAC_CLAUDE_ARGS":      new("--model,opus"),
+			"SLAC_DISALLOWED_TOOLS": new("Bash,Edit"),
 		}))
+
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Claude.Timeout != 90*time.Second ||
-			!slices.Equal(cfg.Claude.Args, []string{"--model", "opus"}) ||
-			!slices.Equal(cfg.Claude.DisallowedTools, []string{"Bash", "Edit"}) {
-			t.Errorf("claude = %+v", cfg.Claude)
+		want := Claude{Timeout: 90 * time.Second, Args: []string{"--model", "opus"}, DisallowedTools: []string{"Bash", "Edit"}}
+		if diff := cmp.Diff(want, cfg.Claude); diff != "" {
+			t.Errorf("claude の設定 (-want +got):\n%s", diff)
 		}
 	})
 
-	const unset = "<unset>"
-	for _, tt := range []struct{ name, key, value, wantErr string }{
-		{name: "必須がない", key: "SLACK_OWNER_ID", value: unset, wantErr: "SLACK_OWNER_ID"},
-		// .env.example の「export SLACK_OWNER_ID=」のまま source すると、変数はあるが空になる
-		{name: "SLACK_APP_TOKEN が空", key: "SLACK_APP_TOKEN", value: "", wantErr: "SLACK_APP_TOKEN is empty"},
-		{name: "SLACK_BOT_TOKEN が空", key: "SLACK_BOT_TOKEN", value: "", wantErr: "SLACK_BOT_TOKEN is empty"},
-		{name: "SLACK_OWNER_ID が空", key: "SLACK_OWNER_ID", value: "", wantErr: "SLACK_OWNER_ID is empty"},
-		// 読めないときは、環境変数の名前ではなく項目の名前で出る
-		{name: "上限が読めない", key: "SLAC_CLAUDE_TIMEOUT", value: "abc", wantErr: `Timeout: time: invalid duration "abc"`},
-		{name: "上限が0", key: "SLAC_CLAUDE_TIMEOUT", value: "0s", wantErr: "SLAC_CLAUDE_TIMEOUT"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			m := maps.Clone(required)
-			if tt.value == unset {
-				delete(m, tt.key)
-			} else {
-				m[tt.key] = tt.value
+	t.Run("SLAC_REACTION で、受け付けた投稿に付けるリアクションを変えられる。コロンで囲んでもよい", func(t *testing.T) {
+		for _, v := range []string{"hourglass", ":hourglass:"} {
+			cfg, err := load(t.Context(), env(map[string]*string{"SLAC_REACTION": new(v)}))
+
+			if err != nil || cfg.Reaction != "hourglass" {
+				t.Errorf("SLAC_REACTION=%s: (%q, %v), want hourglass", v, cfg.Reaction, err)
 			}
-			_, err := load(t.Context(), envconfig.MapLookuper(m))
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("err = %v, want it to mention %s", err, tt.wantErr)
+		}
+	})
+
+	t.Run("SLAC_REACTION が空なら（コロンだけでも）、既定の eyes にする", func(t *testing.T) {
+		for _, v := range []string{"", "::"} {
+			cfg, err := load(t.Context(), env(map[string]*string{"SLAC_REACTION": new(v)}))
+
+			if err != nil || cfg.Reaction != "eyes" {
+				t.Errorf("SLAC_REACTION=%q: (%q, %v), want eyes", v, cfg.Reaction, err)
 			}
-		})
-	}
+		}
+	})
+
+	t.Run("必須の環境変数がなければ、その名前を挙げてエラーにする", func(t *testing.T) {
+		_, err := load(t.Context(), env(map[string]*string{"SLACK_OWNER_ID": nil}))
+
+		if err == nil || !strings.Contains(err.Error(), "SLACK_OWNER_ID") {
+			t.Errorf("err = %v, want SLACK_OWNER_ID を挙げたエラー", err)
+		}
+	})
+
+	t.Run("必須の環境変数が空なら、エラーにする（.env.example の「export SLACK_OWNER_ID=」のまま source したとき）", func(t *testing.T) {
+		for key := range required {
+			_, err := load(t.Context(), env(map[string]*string{key: new("")}))
+
+			if want := key + " is empty"; err == nil || err.Error() != want {
+				t.Errorf("%s が空: err = %v, want %s", key, err, want)
+			}
+		}
+	})
+
+	t.Run("上限が時間として読めなければ、エラーにする", func(t *testing.T) {
+		_, err := load(t.Context(), env(map[string]*string{"SLAC_CLAUDE_TIMEOUT": new("abc")}))
+
+		// 環境変数の名前ではなく、項目の名前（Timeout）で出る
+		if err == nil || !strings.Contains(err.Error(), `Timeout: time: invalid duration "abc"`) {
+			t.Errorf("err = %v, want 時間として読めないエラー", err)
+		}
+	})
+
+	t.Run("上限が0なら、エラーにする", func(t *testing.T) {
+		_, err := load(t.Context(), env(map[string]*string{"SLAC_CLAUDE_TIMEOUT": new("0s")}))
+
+		if err == nil || err.Error() != "SLAC_CLAUDE_TIMEOUT must be positive" {
+			t.Errorf("err = %v, want SLAC_CLAUDE_TIMEOUT must be positive", err)
+		}
+	})
 }

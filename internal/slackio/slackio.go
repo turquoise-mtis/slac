@@ -1,5 +1,6 @@
-// Package slackio は、slack-go を使う唯一のパッケージ。
-// Socket Mode でつなぎ、DM とメンションを bot.Message にして渡し、bot.Poster として投稿とリアクションをする。
+// Package slackio は、Slack とやり取りする唯一のパッケージ。
+// Socket Mode でつなぎ、DM とメンションを bot.Message にして渡し（slackio.go）、
+// bot.Poster として投稿、リアクション、作業中の印（post.go）と、回答のストリーミング（stream.go）をする。
 package slackio
 
 import (
@@ -16,41 +17,29 @@ import (
 	"github.com/turquoise-mtis/slac/internal/bot"
 )
 
-const (
-	// maxTextRunes は、投稿する文の上限。markdown_text は12,000字までだが、数え方を確かめていないので余裕を見る。
-	// UTF-16 で数えるなら絵文字の多い文は超えうるが、そのときは Post がエラーを返す。
-	maxTextRunes = 11000
-	cutNote      = "\n\n（長いので切りました）"
-)
-
 // Conn は、Slack とのつながり。
 type Conn struct {
-	api *slack.Client
-	sm  *socketmode.Client
+	api    *slack.Client
+	sm     *socketmode.Client
+	teamID string // AuthTest が auth.test で取る。チャンネルでストリーミングするときに要る
 }
 
 // New は、appToken（xapp-）で Socket Mode につなぎ、botToken（xoxb-）で Web API を呼ぶ Conn を返す。
 func New(appToken, botToken string) *Conn {
 	// slack-go の既定の http.Client には期限がない。投稿が止まると Bot の全体のロックが外れないので、期限を付ける。
-	httpClient := &http.Client{Timeout: 30 * time.Second}
-	api := slack.New(botToken, slack.OptionAppLevelToken(appToken), slack.OptionHTTPClient(httpClient))
+	api := slack.New(botToken, slack.OptionAppLevelToken(appToken), slack.OptionHTTPClient(&http.Client{Timeout: 30 * time.Second}))
 	return &Conn{api: api, sm: socketmode.New(api)}
 }
 
-// BotUserID は、auth.test で Bot 自身のユーザー ID を返す。トークンの誤りもここで分かる。
-func (c *Conn) BotUserID(ctx context.Context) (string, error) {
+// AuthTest は、Slack の auth.test を呼び、Bot 自身のユーザー ID を返す。トークンの誤りもここで分かる。
+// あわせてワークスペースの ID を覚える（Run の前に呼ぶ）。
+func (c *Conn) AuthTest(ctx context.Context) (botUserID string, err error) {
 	auth, err := c.api.AuthTestContext(ctx)
 	if err != nil {
 		return "", err
 	}
+	c.teamID = auth.TeamID
 	return auth.UserID, nil
-}
-
-// Rejected は、err が Slack に断られた失敗（トークンの誤りなど）かを返す。ネットワークの失敗なら false。
-// やり直しても直らない失敗と、時間をおけば直りうる失敗を分けるのに使う。
-func Rejected(err error) bool {
-	_, ok := errors.AsType[slack.SlackErrorResponse](err)
-	return ok
 }
 
 // Run は、Socket Mode でつなぎ、届いた DM とメンションを1件ずつ goroutine で handle に渡す。
@@ -92,6 +81,13 @@ func (c *Conn) receive(ctx context.Context, handle func(context.Context, bot.Mes
 	}
 }
 
+// IsRejected は、err が Slack に断られた失敗（トークンの誤りなど）かを返す。ネットワークの失敗なら false。
+// やり直しても直らない失敗と、時間をおけば直りうる失敗を分けるのに使う。
+func IsRejected(err error) bool {
+	_, ok := errors.AsType[slack.SlackErrorResponse](err)
+	return ok
+}
+
 // toMessage は、Events API の内側のイベントから DM かメンションを取り出す。どちらでもなければ ok は false。
 // 照合と本文には e.User と e.Text を使い、e.Message.User は使わない。
 // message_changed などの通知では e.User は空だが e.Message.User は本人なので、それを使うと編集やリンク展開のたびにまた答えてしまう。
@@ -105,24 +101,4 @@ func toMessage(inner any) (m bot.Message, ok bool) {
 			User: e.User, Text: e.Text}, true
 	}
 	return bot.Message{}, false
-}
-
-// React は、channel の ts の投稿にリアクション name を付ける。
-func (c *Conn) React(ctx context.Context, channel, ts, name string) error {
-	return c.api.AddReactionContext(ctx, name, slack.NewRefToMessage(channel, ts))
-}
-
-// Post は、text を markdown_text で channel の threadTS のスレッドに投稿する。
-// 上限を超える text は切り、切ったことを末尾に書く。
-func (c *Conn) Post(ctx context.Context, channel, threadTS, text string) error {
-	_, _, err := c.api.PostMessageContext(ctx, channel,
-		slack.MsgOptionTS(threadTS), slack.MsgOptionMarkdownText(truncate(text, maxTextRunes)))
-	return err
-}
-
-func truncate(s string, n int) string {
-	if r := []rune(s); len(r) > n {
-		return string(r[:n]) + cutNote
-	}
-	return s
 }

@@ -1,4 +1,4 @@
-.PHONY: install build check fmt test lint lint-fix launchd-install launchd-uninstall start stop restart status logs clear-logs help
+.PHONY: install build check generate fmt lint lint-fix test launchd-install launchd-uninstall start stop restart status logs clear-logs help
 .DEFAULT_GOAL := help
 
 # 自分の環境の値（WORKDIR、ENV_FILE など）は local.mk に書く
@@ -24,19 +24,23 @@ build: ## Build slac to $(BIN)/slac (default ~/bin; launchd runs this one)
 
 ##@ Development
 
-check: fmt test lint ## Check code formatting, run tests, and lint
+check: generate ## Check code formatting, run tests, and lint
+	$(MAKE) fmt lint test
+
+generate: ## Regenerate the test mocks with moq (after changing an interface)
+	go generate ./...
 
 fmt: ## Check code formatting with gofmt
 	@files="$$(gofmt -l .)"; if [ -n "$$files" ]; then echo "$$files"; exit 1; fi
-
-test: ## Test
-	go test -race ./...
 
 lint: ## Lint with golangci-lint
 	$(GOLANGCI_LINT) run -v
 
 lint-fix: ## Lint with golangci-lint and fix
 	$(GOLANGCI_LINT) run -v --fix
+
+test: ## Test
+	go test -race ./...
 
 ##@ Run in the background (launchd)
 

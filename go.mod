@@ -3,6 +3,7 @@ module github.com/turquoise-mtis/slac
 go 1.27.4
 
 require (
+	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
 	github.com/sethvargo/go-envconfig/v2 v2.0.0
 	github.com/slack-go/slack v0.36.0

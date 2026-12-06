@@ -4,18 +4,26 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
+
+	"github.com/turquoise-mtis/slac/internal/bot"
 )
 
-// fakeClaude は、PATH の先頭に置く偽の claude（Ask は呼ぶたびに PATH から claude を探す）。
-// 引数（1行に1つ）を FAKE_DIR の args に足し、stdin を書く。FAKE_NO_SESSION があれば、--resume には本物と同じ文で、会話がないと答える。
-// FAKE_SLEEP があればその秒数だけ待ち、FAKE_STDOUT と FAKE_STDERR を出して、FAKE_EXIT で終わる。
-// 本物と同じく、SIGINT を受けたら子（sleep）を片付け、FAKE_INT_STDOUT（本物は is_error の JSON）を出して終わる。
-const fakeClaude = `#!/bin/sh
-trap 'kill $pid 2>/dev/null; echo INT > "$FAKE_DIR/signal"; printf "%s" "$FAKE_INT_STDOUT"; exit 0' INT
-printf '%s\n' "$@" >> "$FAKE_DIR/args"
+// fakeScript は、PATH の先頭に置く偽の claude。呼ばれるたびに、引数（1行に1つ）と区切りの行を calls に足し、stdin を stdin に書く。
+// FAKE_NO_SESSION があれば、--resume には本物と同じ文で「会話がない」と答える。
+// FAKE_SLEEP があればその秒数だけ待ってから、FAKE_STDOUT と FAKE_STDERR を出し、FAKE_EXIT で終わる。
+// 本物と同じく、SIGINT を受けたら子（sleep）を片付け、FAKE_ON_INTERRUPT（本物は is_error の JSON）を出して終わる。
+const fakeScript = `#!/bin/sh
+trap 'kill $pid 2>/dev/null; echo INT > "$FAKE_DIR/signal"; printf "%s" "$FAKE_ON_INTERRUPT"; exit 0' INT
+printf '%s\n' "$@" '<end>' >> "$FAKE_DIR/calls"
 cat > "$FAKE_DIR/stdin"
 case " $* " in *" --resume "*)
 	if [ -n "$FAKE_NO_SESSION" ]; then
@@ -33,35 +41,91 @@ printf '%s' "$FAKE_STDERR" >&2
 exit "$FAKE_EXIT"
 `
 
-// 出力の JSON は本物の形から要らない欄を除いたもの。形が変わっていないかは、次で本物を見て比べる：
-//
-//	echo こんにちは | claude -p --output-format json --tools Read
-const (
-	okJSON  = `{"type":"result","subtype":"success","is_error":false,"result":"答えです","session_id":"s-1","num_turns":1}`
-	errJSON = `{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate","session_id":"s-1"}`
-	// intJSON は、本物が SIGINT で止まったときの出力（2026-12-01 に確かめた形）。
-	intJSON = `{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s-1","errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use"]}`
-)
+// fakeClaude は、偽の claude の動き方。
+type fakeClaude struct {
+	stdout, stderr string
+	exit           int
+	sleep          time.Duration // 出す前に待つ時間（秒に切り捨てる）
+	onInterrupt    string        // SIGINT を受けたときに stdout に出す文
+	noSession      string        // 空でなければ、--resume にはこの ID の会話がないと答える
+}
 
-// baseArgs は、質問ごとに必ず付く引数。質問は argv に入らず、Slack に送るツールの拒否と、確認を待たない指定が毎回付く。
-const baseArgs = "-p\n--output-format\njson\n" +
-	"--disallowedTools\nmcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Slack__slack_schedule_message\n" +
-	"--permission-prompts\nnone\n"
-
-// installFakeClaude は、偽の claude を一時ディレクトリに置いて PATH の先頭に足し、そのディレクトリを返す。
-func installFakeClaude(t *testing.T) string {
+// install は、偽の claude を一時ディレクトリに置いて PATH の先頭に足し、呼ばれたときの記録を返す。
+func (f fakeClaude) install(t *testing.T) record {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(fakeClaude), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(fakeScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_DIR", dir)
-	return dir
+	t.Setenv("FAKE_STDOUT", f.stdout)
+	t.Setenv("FAKE_STDERR", f.stderr)
+	t.Setenv("FAKE_EXIT", strconv.Itoa(f.exit))
+	t.Setenv("FAKE_ON_INTERRUPT", f.onInterrupt)
+	t.Setenv("FAKE_NO_SESSION", f.noSession)
+	sleep := ""
+	if f.sleep > 0 {
+		sleep = strconv.Itoa(int(f.sleep.Seconds()))
+	}
+	t.Setenv("FAKE_SLEEP", sleep)
+	return record{dir}
 }
 
-// mustNew は、New が失敗したらテストを止める。
-func mustNew(t *testing.T, opts Options) *Client {
+// record は、偽の claude が呼ばれたときの記録。
+type record struct{ dir string }
+
+// calls は、呼ばれるたびの引数を、呼ばれた順に返す。
+func (r record) calls(t *testing.T) [][]string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(r.dir, "calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	var args []string
+	for line := range strings.Lines(string(b)) {
+		if line = strings.TrimSuffix(line, "\n"); line == "<end>" {
+			calls = append(calls, args)
+			args = nil
+		} else {
+			args = append(args, line)
+		}
+	}
+	return calls
+}
+
+// stdin は、最後に呼ばれたときに stdin で受け取った文を返す。
+func (r record) stdin(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(r.dir, "stdin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// interrupted は、SIGINT を受けたかを返す。
+func (r record) interrupted() bool {
+	_, err := os.Stat(filepath.Join(r.dir, "signal"))
+	return err == nil
+}
+
+// baseArgs は、質問ごとに必ず付く引数。出力は stream-json で、Slack に送るツールを拒否し、確認を待たない。
+var baseArgs = []string{
+	"-p",
+	"--output-format", "stream-json", "--verbose",
+	"--disallowedTools", "mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Slack__slack_schedule_message",
+	"--permission-prompts", "none",
+}
+
+// okJSON は、本物の result のイベントから要らない欄を除いたもの。形が変わっていないかは、次で本物を見て比べる：
+//
+//	echo こんにちは | claude -p --output-format stream-json --verbose --tools Read
+const okJSON = `{"type":"result","subtype":"success","is_error":false,"result":"答えです","session_id":"s-1"}`
+
+// newClient は、opts で Client を作る。作れなければテストを止める。
+func newClient(t *testing.T, opts Options) *Client {
 	t.Helper()
 	c, err := New(opts)
 	if err != nil {
@@ -70,122 +134,147 @@ func mustNew(t *testing.T, opts Options) *Client {
 	return c
 }
 
-// TestAsk は、claude に渡す引数と stdin、出力の JSON と失敗の読み分けを確かめる。
 func TestAsk(t *testing.T) {
-	dir := installFakeClaude(t)
-	cc := Options{Timeout: time.Minute}
+	t.Run("新しい会話は、決めた session ID で始め、質問は stdin で渡す", func(t *testing.T) {
+		rec := fakeClaude{stdout: okJSON}.install(t)
 
-	tests := []struct {
-		name                                     string
-		resume                                   bool
-		stdout, stderr, exit, wantReply, wantErr string
-	}{
-		{name: "新しい会話", stdout: okJSON, exit: "0", wantReply: "答えです"},
-		{name: "続き", resume: true, stdout: okJSON, exit: "0", wantReply: "答えです"},
-		{name: "is_error", stdout: errJSON, exit: "1", wantErr: "Failed to authenticate"},
-		{name: "errors の形が違う", stdout: `{"is_error":true,"result":"Failed","session_id":"s-1","errors":"boom"}`, exit: "1", wantErr: "Failed"},
-		{name: "JSON でない", stderr: "Error: not logged in\n", exit: "1", wantErr: "Error: not logged in"},
-		{name: "何も出さない", exit: "1", wantErr: "run claude -p: exit status 1"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_ = os.Remove(filepath.Join(dir, "args")) // 前の行の記録を残さない
-			_ = os.Remove(filepath.Join(dir, "stdin"))
-			t.Setenv("FAKE_STDOUT", tt.stdout)
-			t.Setenv("FAKE_STDERR", tt.stderr)
-			t.Setenv("FAKE_EXIT", tt.exit)
+		reply, err := newClient(t, Options{Timeout: time.Minute}).Ask(t.Context(), bot.Question{Text: "-で始まる質問", SessionID: "s-1"})
 
-			reply, err := mustNew(t, cc).Ask(t.Context(), "-質問です", "s-1", tt.resume, "")
-			if reply != tt.wantReply {
-				t.Errorf("reply = %q, want %q", reply, tt.wantReply)
-			}
-			if (err == nil) != (tt.wantErr == "") || err != nil && err.Error() != tt.wantErr {
-				t.Errorf("err = %v, want %q", err, tt.wantErr)
-			}
-
-			if stdin, _ := os.ReadFile(filepath.Join(dir, "stdin")); string(stdin) != "-質問です" {
-				t.Errorf("stdin = %q, want the question", stdin)
-			}
-			want := baseArgs + "--session-id\ns-1\n"
-			if tt.resume {
-				want = baseArgs + "--resume\ns-1\n"
-			}
-			if args, _ := os.ReadFile(filepath.Join(dir, "args")); string(args) != want {
-				t.Errorf("args = %q, want %q", args, want)
-			}
-		})
-	}
-}
-
-// TestAskOptions は、設定で足したツールと引数が、Slack の送るツールの拒否を消さずに付き、
-// システムプロンプトが --append-system-prompt で渡ることを確かめる。
-func TestAskOptions(t *testing.T) {
-	dir := installFakeClaude(t)
-	t.Setenv("FAKE_STDOUT", okJSON)
-	t.Setenv("FAKE_STDERR", "")
-	t.Setenv("FAKE_EXIT", "0")
-	cc := Options{Timeout: time.Minute, Args: []string{"--model", "opus"}, DisallowedTools: []string{"Bash"}}
-
-	if _, err := mustNew(t, cc).Ask(t.Context(), "質問です", "s-1", true, "Slack で答える"); err != nil {
-		t.Fatal(err)
-	}
-	want := "-p\n--output-format\njson\n" +
-		"--disallowedTools\nmcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Slack__slack_schedule_message,Bash\n" +
-		"--permission-prompts\nnone\n--append-system-prompt\nSlack で答える\n--model\nopus\n--resume\ns-1\n"
-	if args, _ := os.ReadFile(filepath.Join(dir, "args")); string(args) != want {
-		t.Errorf("args = %q, want %q", args, want)
-	}
-}
-
-// TestAskNoSession は、続きの会話が見つからなければ、同じ session ID で新しく始めることを確かめる。
-func TestAskNoSession(t *testing.T) {
-	dir := installFakeClaude(t)
-	t.Setenv("FAKE_NO_SESSION", "s-1")
-	t.Setenv("FAKE_STDOUT", okJSON)
-	t.Setenv("FAKE_STDERR", "")
-	t.Setenv("FAKE_EXIT", "0")
-
-	reply, err := mustNew(t, Options{Timeout: time.Minute}).Ask(t.Context(), "質問です", "s-1", true, "")
-	if reply != "答えです" || err != nil {
-		t.Errorf("got (%q, %v), want (答えです, nil)", reply, err)
-	}
-	want := baseArgs + "--resume\ns-1\n" + baseArgs + "--session-id\ns-1\n"
-	if args, _ := os.ReadFile(filepath.Join(dir, "args")); string(args) != want {
-		t.Errorf("args = %q, want %q", args, want)
-	}
-}
-
-// TestAskTimeout は、上限を過ぎたら claude に SIGINT を送り、context.DeadlineExceeded を返すことを確かめる。
-// SIGKILL を送ると、claude が Bash で動かしていたコマンドが残る。
-func TestAskTimeout(t *testing.T) {
-	dir := installFakeClaude(t)
-	t.Setenv("FAKE_SLEEP", "30")
-	t.Setenv("FAKE_STDOUT", okJSON) // 止まらなければ、答えを出してしまう
-	t.Setenv("FAKE_STDERR", "")
-	t.Setenv("FAKE_EXIT", "0")
-	t.Setenv("FAKE_INT_STDOUT", intJSON)
-
-	// 上限は、偽の claude が trap を張り終える時間より十分長く（テストを並べて負荷が高いと、sh の起動が遅れる）。
-	_, err := mustNew(t, Options{Timeout: 2 * time.Second}).Ask(t.Context(), "質問です", "s-1", false, "")
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("err = %v, want context.DeadlineExceeded", err)
-	}
-	if sig, _ := os.ReadFile(filepath.Join(dir, "signal")); string(sig) != "INT\n" {
-		t.Errorf("signal = %q, want SIGINT", sig)
-	}
-}
-
-// TestNewReservedArgs は、slac が付ける引数を Options.Args で上書きできないことを確かめる。
-func TestNewReservedArgs(t *testing.T) {
-	for _, args := range [][]string{
-		{"--output-format", "text"}, {"--resume=s-1"}, {"-p"}, {"--disallowed-tools", "Read"}, {"--append-system-prompt", "x"},
-		{"--session-id", "s-1"}, {"--fork-session"}, {"--no-session-persistence"},
-	} {
-		if _, err := New(Options{Timeout: time.Minute, Args: args}); err == nil {
-			t.Errorf("New(%q) = nil error, want an error", args)
+		if reply != "答えです" || err != nil {
+			t.Errorf("Ask = (%q, %v), want (答えです, nil)", reply, err)
 		}
-	}
-	if _, err := New(Options{Timeout: time.Minute, Args: []string{"--model", "opus"}}); err != nil {
-		t.Errorf("New(--model opus) = %v, want nil", err)
-	}
+		if diff := cmp.Diff([][]string{slices.Concat(baseArgs, []string{"--session-id", "s-1"})}, rec.calls(t)); diff != "" {
+			t.Errorf("引数 (-want +got):\n%s", diff)
+		}
+		// 「-」で始まる質問を引数に入れると、フラグに読まれる
+		if got := rec.stdin(t); got != "-で始まる質問" {
+			t.Errorf("stdin = %q, want 質問", got)
+		}
+	})
+
+	t.Run("続きなら、--resume で session ID の会話を続ける", func(t *testing.T) {
+		rec := fakeClaude{stdout: okJSON}.install(t)
+
+		if _, err := newClient(t, Options{Timeout: time.Minute}).Ask(t.Context(), bot.Question{Text: "続き", SessionID: "s-1", Resume: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		if diff := cmp.Diff([][]string{slices.Concat(baseArgs, []string{"--resume", "s-1"})}, rec.calls(t)); diff != "" {
+			t.Errorf("引数 (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("拒否するツールを足し、システムプロンプトと設定の引数を、slac の引数の後ろに付ける", func(t *testing.T) {
+		rec := fakeClaude{stdout: okJSON}.install(t)
+		opts := Options{Timeout: time.Minute, Args: []string{"--model", "opus"}, DisallowedTools: []string{"Bash"}}
+
+		if _, err := newClient(t, opts).Ask(t.Context(), bot.Question{Text: "質問", SessionID: "s-1", SystemPrompt: "Slack で答える"}); err != nil {
+			t.Fatal(err)
+		}
+
+		want := []string{
+			"-p",
+			"--output-format", "stream-json", "--verbose",
+			"--disallowedTools", "mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Slack__slack_schedule_message,Bash",
+			"--permission-prompts", "none",
+			"--append-system-prompt", "Slack で答える",
+			"--model", "opus",
+			"--session-id", "s-1",
+		}
+		if diff := cmp.Diff([][]string{want}, rec.calls(t)); diff != "" {
+			t.Errorf("引数 (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("使ったツールを、出力を読みながら OnTool に知らせる", func(t *testing.T) {
+		fakeClaude{stdout: toolsJSON}.install(t)
+		var got []bot.ToolEvent
+
+		_, err := newClient(t, Options{Timeout: time.Minute}).Ask(t.Context(), bot.Question{
+			Text: "質問", SessionID: "s-1", OnTool: func(ev bot.ToolEvent) { got = append(got, ev) },
+		})
+
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 4 {
+			t.Errorf("知らせた数 = %d, want 4（2つのツールの始めと終わり）: %+v", len(got), got)
+		}
+	})
+
+	t.Run("続きの会話が見つからなければ、同じ session ID で新しく始め直す", func(t *testing.T) {
+		rec := fakeClaude{stdout: okJSON, noSession: "s-1"}.install(t)
+
+		reply, err := newClient(t, Options{Timeout: time.Minute}).Ask(t.Context(), bot.Question{Text: "続き", SessionID: "s-1", Resume: true})
+
+		if reply != "答えです" || err != nil {
+			t.Errorf("Ask = (%q, %v), want (答えです, nil)", reply, err)
+		}
+		want := [][]string{
+			slices.Concat(baseArgs, []string{"--resume", "s-1"}),
+			slices.Concat(baseArgs, []string{"--session-id", "s-1"}),
+		}
+		if diff := cmp.Diff(want, rec.calls(t)); diff != "" {
+			t.Errorf("呼び出しの引数 (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("JSON を出さずに失敗したら、stderr の文をエラーにする", func(t *testing.T) {
+		fakeClaude{stderr: "Error: not logged in\n", exit: 1}.install(t)
+
+		_, err := newClient(t, Options{Timeout: time.Minute}).Ask(t.Context(), bot.Question{Text: "質問", SessionID: "s-1"})
+
+		if err == nil || err.Error() != "Error: not logged in" {
+			t.Errorf("err = %v, want Error: not logged in", err)
+		}
+	})
+
+	t.Run("上限を過ぎたら、SIGKILL ではなく SIGINT で止めて、DeadlineExceeded を返す", func(t *testing.T) {
+		// 本物は SIGINT で止まると is_error の JSON を出す（2026-12-01 に確かめた形）
+		interrupted := `{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s-1","errors":["[ede_diagnostic] stop_reason=tool_use"]}`
+		// 止まらなければ、30秒後に回答を出してしまう
+		rec := fakeClaude{stdout: okJSON, sleep: 30 * time.Second, onInterrupt: interrupted}.install(t)
+
+		// テストが SIGINT を無視した状態で起動されると（GoLand の Run など）、偽の claude も無視したまま起動し、sh は trap を張れない。
+		// slac の main.go と同じく SIGINT を受けておくと、起動する偽の claude は SIGINT を既定の扱いで受け取る。
+		sigs := make(chan os.Signal, 1)
+		signal.Notify(sigs, os.Interrupt)
+		defer signal.Stop(sigs)
+
+		// 上限は、偽の claude が trap を張り終える時間より十分長く（テストを並べて負荷が高いと、sh の起動が遅れる）
+		_, err := newClient(t, Options{Timeout: 500 * time.Millisecond}).Ask(t.Context(), bot.Question{Text: "質問", SessionID: "s-1"})
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if !rec.interrupted() {
+			t.Error("SIGINT を受けていない（SIGKILL だと、claude が Bash で動かしていたコマンドが残る）")
+		}
+	})
+}
+
+func TestNew(t *testing.T) {
+	t.Run("slac が付ける引数と、会話の扱いを変える引数は、Options.Args に書けない", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"-p"},
+			{"--output-format", "text"},
+			{"--input-format", "stream-json"},
+			{"--disallowed-tools", "Read"},
+			{"--append-system-prompt", "x"},
+			{"--resume=s-1"}, // = でつないでも同じ
+			{"--session-id", "s-1"},
+			{"--fork-session"},
+			{"--no-session-persistence"},
+		} {
+			if _, err := New(Options{Timeout: time.Minute, Args: args}); err == nil {
+				t.Errorf("New(Args: %q) = nil error, want an error", args)
+			}
+		}
+	})
+
+	t.Run("ほかの引数は書ける", func(t *testing.T) {
+		if _, err := New(Options{Timeout: time.Minute, Args: []string{"--model", "opus"}}); err != nil {
+			t.Errorf("New(Args: --model opus) = %v, want nil", err)
+		}
+	})
 }
