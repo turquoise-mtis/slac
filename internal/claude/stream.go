@@ -21,14 +21,17 @@ type result struct {
 	Errors    json.RawMessage `json:"errors"` // 型が想定と違っても、result と session_id は読めるように
 }
 
-// event は、stream-json の出力の1行（イベント）のうち、slac が読む部分。
-// system（フックや init など）や rate_limit_event のように、slac が使わないイベントは読み飛ばす。
+// event は、stream-json の出力の1行（イベント）の種類。ほかの欄の形は種類ごとに違う（system の message は文字列のこともある）ので、
+// 種類を見てから、slac が使う種類のイベントだけを、その形で読む。
 type event struct {
-	Type    string `json:"type"`
+	Type string `json:"type"`
+}
+
+// message は、assistant と user のイベントのうち、slac が読む部分。
+type message struct {
 	Message struct {
 		Content json.RawMessage `json:"content"` // 文字列のこともある
 	} `json:"message"`
-	result
 }
 
 // block は、assistant と user のイベントの content の要素のうち、ツールの始めと終わりを知るのに使う部分。
@@ -66,22 +69,29 @@ func (p places) show(path string) string {
 // readStream は、claude -p の stream-json の出力を終わりまで読み、ツールの始め（assistant の tool_use）と
 // 終わり（user の tool_result）を onTool に知らせ、最後の result を返す。result がなければ nil。
 // 1行が数十KB を超えることがあるので、行ではなく JSON の値ごとに読む。
+// slac が使わない種類のイベントと、形が想定と違うイベントは読み飛ばす。JSON として読めない出力のときだけ、読むのをやめてエラーを返す。
 func readStream(r io.Reader, onTool func(bot.ToolEvent), pl places) (*result, error) {
 	dec := json.NewDecoder(r)
 	var last *result
 	for {
-		var e event
-		if err := dec.Decode(&e); err == io.EOF {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err == io.EOF {
 			return last, nil
 		} else if err != nil {
 			return last, err
 		}
 
+		var e event
+		if json.Unmarshal(raw, &e) != nil {
+			continue
+		}
+
 		switch e.Type {
 		case "assistant", "user":
+			var m message
 			var blocks []block
-			if json.Unmarshal(e.Message.Content, &blocks) != nil {
-				continue // content が文字列のとき
+			if json.Unmarshal(raw, &m) != nil || json.Unmarshal(m.Message.Content, &blocks) != nil {
+				continue // message や content が文字列のときなど
 			}
 			for _, b := range blocks {
 				switch {
@@ -92,7 +102,10 @@ func readStream(r io.Reader, onTool func(bot.ToolEvent), pl places) (*result, er
 				}
 			}
 		case "result":
-			last = &e.result
+			var res result
+			if json.Unmarshal(raw, &res) == nil {
+				last = &res
+			}
 		}
 	}
 }

@@ -82,6 +82,29 @@ func TestReadStream(t *testing.T) {
 		}
 	})
 
+	t.Run("欄の形が想定と違うイベントは読み飛ばし、後のイベントを読み続ける", func(t *testing.T) {
+		out := `{"type":"system","subtype":"notification","message":"文字列の message"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"user","message":"文字列の message"}
+{"type":"other","result":{"not":"a string"}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"a.txt"}]}}
+` + okJSON
+		var got []bot.ToolEvent
+
+		res, err := readStream(strings.NewReader(out), func(ev bot.ToolEvent) { got = append(got, ev) }, places{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := []bot.ToolEvent{{ID: "u1", Name: "Bash"}, {ID: "u1", Done: true}}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("知らせたこと (-want +got):\n%s", diff)
+		}
+		if res == nil || res.Result != "答えです" {
+			t.Errorf("result = %+v, want 答えです", res)
+		}
+	})
+
 	t.Run("result がなければ nil を返す", func(t *testing.T) {
 		res, err := readStream(strings.NewReader(`{"type":"system","subtype":"init"}`), func(bot.ToolEvent) {}, places{})
 
