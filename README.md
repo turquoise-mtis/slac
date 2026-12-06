@@ -1,6 +1,7 @@
 # slac
 
 [![CI](https://github.com/turquoise-mtis/slac/actions/workflows/ci.yml/badge.svg)](https://github.com/turquoise-mtis/slac/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/turquoise-mtis/slac/branch/main/graph/badge.svg)](https://codecov.io/gh/turquoise-mtis/slac)
 [![Go](https://img.shields.io/github/go-mod/go-version/turquoise-mtis/slac)](go.mod)
 [![License](https://img.shields.io/github/license/turquoise-mtis/slac)](LICENSE)
 

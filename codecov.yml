@@ -1,0 +1,9 @@
+# カバレッジが下がっても PR を失敗にしない（数字を見るだけにする）
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true
