@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 
 	"github.com/turquoise-mtis/slac/internal/bot"
@@ -31,19 +32,41 @@ type event struct {
 }
 
 // block は、assistant と user のイベントの content の要素のうち、ツールの始めと終わりを知るのに使う部分。
-// ツールの入力（コマンドやファイルの中身）は読まない。
 type block struct {
-	Type      string `json:"type"`
-	ID        string `json:"id"`          // tool_use の ID
-	Name      string `json:"name"`        // tool_use のツールの名前
-	ToolUseID string `json:"tool_use_id"` // tool_result が結果を返す tool_use の ID
-	IsError   bool   `json:"is_error"`    // tool_result が失敗か
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`          // tool_use の ID
+	Name      string          `json:"name"`        // tool_use のツールの名前
+	Input     json.RawMessage `json:"input"`       // tool_use の入力。形はツールごとに違う
+	ToolUseID string          `json:"tool_use_id"` // tool_result が結果を返す tool_use の ID
+	IsError   bool            `json:"is_error"`    // tool_result が失敗か
+}
+
+// toolInput は、ツールの入力のうち、タスクの見出しに使う部分。コマンド（command）やファイルの中身（content）は、秘密が入りうるので読まない。
+type toolInput struct {
+	Description string `json:"description"` // Bash で、何をするかの短い説明
+	FilePath    string `json:"file_path"`   // Read、Edit、Write で、読み書きするファイル
+}
+
+// places は、claude の作業ディレクトリとホーム。
+type places struct{ dir, home string }
+
+// show は、path が作業ディレクトリの下ならそこからのパスに、ホームの下なら ~/ からのパスにする。どちらでもなければそのまま返す。
+// 作業ディレクトリを先に見る（ふつうはホームの下にあるので）。ホームの下に ~/ を付けるのは、作業ディレクトリにも
+// .claude などがあり、~/.claude/settings.json と作業ディレクトリの .claude/settings.json を見分けるため。
+func (p places) show(path string) string {
+	if rel, ok := under(path, p.dir); ok {
+		return rel
+	}
+	if rel, ok := under(path, p.home); ok {
+		return "~/" + rel
+	}
+	return path
 }
 
 // readStream は、claude -p の stream-json の出力を終わりまで読み、ツールの始め（assistant の tool_use）と
 // 終わり（user の tool_result）を onTool に知らせ、最後の result を返す。result がなければ nil。
 // 1行が数十KB を超えることがあるので、行ではなく JSON の値ごとに読む。
-func readStream(r io.Reader, onTool func(bot.ToolEvent)) (*result, error) {
+func readStream(r io.Reader, onTool func(bot.ToolEvent), pl places) (*result, error) {
 	dec := json.NewDecoder(r)
 	var last *result
 	for {
@@ -63,7 +86,7 @@ func readStream(r io.Reader, onTool func(bot.ToolEvent)) (*result, error) {
 			for _, b := range blocks {
 				switch {
 				case e.Type == "assistant" && b.Type == "tool_use":
-					onTool(bot.ToolEvent{ID: b.ID, Name: b.Name})
+					onTool(startEvent(b, pl))
 				case e.Type == "user" && b.Type == "tool_result":
 					onTool(bot.ToolEvent{ID: b.ToolUseID, Done: true, Failed: b.IsError})
 				}
@@ -72,6 +95,34 @@ func readStream(r io.Reader, onTool func(bot.ToolEvent)) (*result, error) {
 			last = &e.result
 		}
 	}
+}
+
+// startEvent は、tool_use の b から、ツールの始めの知らせを作る。
+// 入力から読むのは、Bash の説明と、Read、Edit、Write のファイルのパスだけ。ほかのツール（MCP など）の description などには、
+// 課題の本文のような長い文や秘密が入りうるので読まない。入力が想定と違う形でも、名前だけで知らせる。
+func startEvent(b block, pl places) bot.ToolEvent {
+	ev := bot.ToolEvent{ID: b.ID, Name: b.Name}
+	var in toolInput
+	switch b.Name {
+	case "Bash":
+		if json.Unmarshal(b.Input, &in) == nil {
+			ev.Description = in.Description
+		}
+	case "Read", "Edit", "Write":
+		if json.Unmarshal(b.Input, &in) == nil && in.FilePath != "" {
+			ev.Path = pl.show(in.FilePath)
+		}
+	}
+	return ev
+}
+
+// under は、path が dir の下なら、dir からのパスと true を返す。
+func under(path, dir string) (string, bool) {
+	if dir == "" {
+		return "", false
+	}
+	rel, ok := strings.CutPrefix(path, strings.TrimSuffix(dir, string(filepath.Separator))+string(filepath.Separator))
+	return rel, ok && rel != ""
 }
 
 // answer は、最後の result と、claude の終わり方から、回答と session_id を返す。

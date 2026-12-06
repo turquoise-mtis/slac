@@ -53,8 +53,8 @@ func main() {
 		exit("SLAC_CLAUDE_ARGS を確かめてください", "err", err)
 	}
 
-	b := bot.New(bot.Config{Owner: cfg.OwnerID, BotID: botID, Timeout: cfg.Claude.Timeout}, conn, asker)
-	slog.Info("起動しました", "bot_user_id", botID, "owner_id", cfg.OwnerID,
+	b := bot.New(bot.Config{Owner: cfg.OwnerID, BotID: botID, Timeout: cfg.Claude.Timeout, Reaction: cfg.Reaction}, conn, asker)
+	slog.Info("起動しました", "bot_user_id", botID, "owner_id", cfg.OwnerID, "reaction", cfg.Reaction,
 		"claude_timeout", cfg.Claude.Timeout, "claude_args", cfg.Claude.Args, "disallowed_tools", cfg.Claude.DisallowedTools)
 
 	err = conn.Run(ctx, b.Handle)

@@ -36,7 +36,7 @@ func New(...) *Bot { ... }
 
 const (                         // Handle だけが使う定数は、Handle の直前
 	maxErrorRunes = 500
-	workingStatus = "が作業しています…"
+	workingStatus = "is working…"
 )
 
 func (b *Bot) Handle(...) { ... }

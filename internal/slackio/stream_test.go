@@ -175,40 +175,79 @@ func TestStream(t *testing.T) {
 		}
 	})
 
-	t.Run("Finish は、タスクと回答の文を足してから、メッセージを止めて確定する", func(t *testing.T) {
+	t.Run("タスクを開いたときに足す行は、頭に印を付け、< > & をエスケープし、各行の後に改行を付けて details で送る", func(t *testing.T) {
+		f, s := start(t, nil)
+		task := bot.Task{ID: "others", Title: "Other tools (2)", Status: bot.TaskRunning, Details: []string{"Read: a_b.go", "Bash: Show <!channel> & more"}}
+
+		if err := s.Update(t.Context(), []bot.Task{task}); err != nil {
+			t.Fatal(err)
+		}
+
+		chunk := taskUpdate("others", "Other tools (2)", "in_progress")
+		chunk["details"] = ":white_small_square: Read: a_b.go\n:white_small_square: Bash: Show &lt;!channel&gt; &amp; more\n" // details の <!channel> は通知になりうる
+		want := map[string]any{"channel": "D1", "ts": "9.0", "chunks": []any{chunk}}
+		if diff := cmp.Diff(want, f.form(0)); diff != "" {
+			t.Errorf("chat.appendStream のフォーム (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("Finish は、タスクを反映してから回答の文を足し（文を断られてもタスクは確定させるため、分けて送る）、メッセージを止めて確定する", func(t *testing.T) {
 		f, s := start(t, nil)
 
 		if err := s.Finish(t.Context(), []bot.Task{{ID: "t1", Title: "Bash", Status: bot.TaskDone}}, "答えです"); err != nil {
 			t.Fatal(err)
 		}
 
-		if diff := cmp.Diff([]string{"chat.appendStream", "chat.stopStream"}, f.methods()); diff != "" {
+		if diff := cmp.Diff([]string{"chat.appendStream", "chat.appendStream", "chat.stopStream"}, f.methods()); diff != "" {
 			t.Fatalf("呼んだ method (-want +got):\n%s", diff)
 		}
-		wantAppend := map[string]any{
-			"channel": "D1",
-			"ts":      "9.0",
-			"chunks": []any{
-				taskUpdate("t1", "Bash", "complete"),
-				map[string]any{"type": "markdown_text", "text": "答えです"},
-			}}
-		if diff := cmp.Diff(wantAppend, f.form(0)); diff != "" {
-			t.Errorf("chat.appendStream のフォーム (-want +got):\n%s", diff)
+		wantTasks := map[string]any{"channel": "D1", "ts": "9.0", "chunks": []any{taskUpdate("t1", "Bash", "complete")}}
+		if diff := cmp.Diff(wantTasks, f.form(0)); diff != "" {
+			t.Errorf("1回目の chat.appendStream のフォーム (-want +got):\n%s", diff)
 		}
-		if diff := cmp.Diff(map[string]any{"channel": "D1", "ts": "9.0"}, f.form(1)); diff != "" {
+		wantText := map[string]any{"channel": "D1", "ts": "9.0", "chunks": []any{map[string]any{"type": "markdown_text", "text": "答えです"}}}
+		if diff := cmp.Diff(wantText, f.form(1)); diff != "" {
+			t.Errorf("2回目の chat.appendStream のフォーム (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(map[string]any{"channel": "D1", "ts": "9.0"}, f.form(2)); diff != "" {
 			t.Errorf("chat.stopStream のフォーム (-want +got):\n%s", diff)
 		}
 	})
 
-	t.Run("Finish で回答の文を足せなければ、エラーを返し、止めない", func(t *testing.T) {
-		f, s := start(t, map[string]string{"chat.appendStream": `{"ok":false,"error":"message_not_in_streaming_state"}`})
+	t.Run("Finish で反映するタスクがなければ、文だけを足す", func(t *testing.T) {
+		f, s := start(t, nil)
+
+		if err := s.Finish(t.Context(), nil, "答えです"); err != nil {
+			t.Fatal(err)
+		}
+
+		if diff := cmp.Diff([]string{"chat.appendStream", "chat.stopStream"}, f.methods()); diff != "" {
+			t.Errorf("呼んだ method (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("Finish で回答の文を足せなければ、メッセージを止めて確定してから、エラーを返す（書きかけで残さない）", func(t *testing.T) {
+		f, s := start(t, map[string]string{"chat.appendStream": `{"ok":false,"error":"msg_too_long"}`})
 
 		err := s.Finish(t.Context(), nil, "答えです")
+
+		if err == nil || err.Error() != "msg_too_long" {
+			t.Errorf("err = %v, want msg_too_long（呼び出し側がふつうに投稿する）", err)
+		}
+		if diff := cmp.Diff([]string{"chat.appendStream", "chat.stopStream"}, f.methods()); diff != "" {
+			t.Errorf("呼んだ method (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("Finish でタスクを反映できなければ、文は足さず、メッセージを止めて確定してから、エラーを返す", func(t *testing.T) {
+		f, s := start(t, map[string]string{"chat.appendStream": `{"ok":false,"error":"message_not_in_streaming_state"}`})
+
+		err := s.Finish(t.Context(), []bot.Task{{ID: "t1", Title: "Bash", Status: bot.TaskDone}}, "答えです")
 
 		if err == nil {
 			t.Error("err = nil, want an error（呼び出し側がふつうに投稿する）")
 		}
-		if diff := cmp.Diff([]string{"chat.appendStream"}, f.methods()); diff != "" {
+		if diff := cmp.Diff([]string{"chat.appendStream", "chat.stopStream"}, f.methods()); diff != "" {
 			t.Errorf("呼んだ method (-want +got):\n%s", diff)
 		}
 	})

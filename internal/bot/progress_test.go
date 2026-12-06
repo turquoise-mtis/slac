@@ -138,9 +138,9 @@ func TestProgress(t *testing.T) {
 			stream := newStream()
 			p := startedProgress(t, newPoster(stream))
 
-			p.finish(t.Context(), "エラー：10分で終わらなかったので止めました", false)
+			p.finish(t.Context(), "Error: stopped because it did not finish within 10 minutes", false)
 
-			want := []finishCall{{Tasks: []Task{{ID: "t1", Title: "Bash", Status: TaskFailed}}, Text: "エラー：10分で終わらなかったので止めました"}}
+			want := []finishCall{{Tasks: []Task{{ID: "t1", Title: "Bash", Status: TaskFailed}}, Text: "Error: stopped because it did not finish within 10 minutes"}}
 			if diff := cmp.Diff(want, finishCallsOf(stream)); diff != "" {
 				t.Errorf("確定の呼び出し (-want +got):\n%s", diff)
 			}

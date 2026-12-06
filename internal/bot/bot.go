@@ -58,9 +58,10 @@ type Question struct {
 
 // Config は、Bot の設定。
 type Config struct {
-	Owner   string        // 答える相手（SLACK_OWNER_ID）
-	BotID   string        // Bot 自身のユーザー ID（メンションを消すのに使う）
-	Timeout time.Duration // Asker の上限。時間切れの文に出す
+	Owner    string        // 答える相手（SLACK_OWNER_ID）
+	BotID    string        // Bot 自身のユーザー ID（メンションを消すのに使う）
+	Timeout  time.Duration // Asker の上限。時間切れの文に出す
+	Reaction string        // 受け付けた投稿に付けるリアクションの絵文字の名前（SLAC_REACTION）
 }
 
 // Bot は、受け取った投稿に答える。状態はここに集める。
@@ -83,8 +84,8 @@ const (
 	// maxErrorRunes は、エラーの文としてスレッドに返す部分の上限。
 	maxErrorRunes = 500
 	// workingStatus は、claude が動いている間にスレッドに出す印の文。
-	// 2026-12 の Slack はこの文を出さず「<App 名> is working」と出すが、文を出すようになったときのために日本語にしておく。
-	workingStatus = "が作業しています…"
+	// 2026-12 の Slack はこの文を出さず「<App 名> is working」と出す。文を出すようになっても見え方が変わらないよう、英語にしておく。
+	workingStatus = "is working…"
 )
 
 // Handle は、m を claude に聞き、回答をスレッドに投稿する。答えない投稿なら何もしない。
@@ -95,8 +96,8 @@ func (b *Bot) Handle(ctx context.Context, m Message) {
 		return
 	}
 
-	if err := b.poster.React(ctx, m.Channel, m.TS, "eyes"); err != nil {
-		slog.Warn(":eyes: を付けられませんでした", "channel", m.Channel, "ts", m.TS, "err", err)
+	if err := b.poster.React(ctx, m.Channel, m.TS, b.cfg.Reaction); err != nil {
+		slog.Warn("リアクションを付けられませんでした", "channel", m.Channel, "ts", m.TS, "reaction", b.cfg.Reaction, "err", err)
 	}
 
 	// 同じスレッドの2通目を1通目と同時に動かすと、2通目は1通目の会話を見つけられないか、同じ記録に混ざって書くので、ロックの中で聞く。
@@ -122,9 +123,9 @@ func (b *Bot) Handle(ctx context.Context, m Message) {
 	if err != nil {
 		slog.Warn("claude が失敗しました", "channel", m.Channel, "thread_ts", thread, "session_id", sessionID, "err", err)
 		if errors.Is(err, context.DeadlineExceeded) {
-			reply = "エラー：" + durationText(b.cfg.Timeout) + "で終わらなかったので止めました"
+			reply = "Error: stopped because it did not finish within " + durationText(b.cfg.Timeout)
 		} else {
-			reply = "エラー：" + shorten(err.Error(), maxErrorRunes)
+			reply = "Error: " + shorten(err.Error(), maxErrorRunes)
 		}
 	}
 
@@ -147,7 +148,7 @@ func (b *Bot) setStatus(ctx context.Context, channel, thread, status string) {
 func (b *Bot) post(ctx context.Context, channel, thread, text string) {
 	if err := b.poster.Post(ctx, channel, thread, text); err != nil {
 		slog.Error("回答を投稿できませんでした", "channel", channel, "thread_ts", thread, "err", err)
-		if err := b.poster.Post(ctx, channel, thread, "エラー：回答を投稿できませんでした（"+err.Error()+"）"); err != nil {
+		if err := b.poster.Post(ctx, channel, thread, "Error: could not post the answer ("+err.Error()+")"); err != nil {
 			slog.Error("エラーの文も投稿できませんでした", "channel", channel, "thread_ts", thread, "err", err)
 		}
 	}
@@ -192,10 +193,13 @@ func promptFor(channel, thread string) string {
 		"。前の流れやほかの人の発言が要るときは、Slack の読み取りのツールでこのスレッドを読む。\n"
 }
 
-// durationText は、d を「10分」のように日本語で書く。分で割り切れなければ 1m30s のような Go の書き方にする。
+// durationText は、d を「10 minutes」のように英語で書く。分で割り切れなければ 1m30s のような Go の書き方にする。
 func durationText(d time.Duration) string {
-	if d >= time.Minute && d%time.Minute == 0 {
-		return fmt.Sprintf("%d分", int(d.Minutes()))
+	if d == time.Minute {
+		return "1 minute"
+	}
+	if d > time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%d minutes", int(d.Minutes()))
 	}
 	return d.String()
 }

@@ -24,7 +24,8 @@ build: ## Build slac to $(BIN)/slac (default ~/bin; launchd runs this one)
 
 ##@ Development
 
-check: generate fmt lint test ## Check code formatting, run tests, and lint
+check: generate ## Check code formatting, run tests, and lint
+	$(MAKE) fmt lint test
 
 generate: ## Regenerate the test mocks with moq (after changing an interface)
 	go generate ./...

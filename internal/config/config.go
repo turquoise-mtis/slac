@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/sethvargo/go-envconfig/v2"
@@ -16,6 +17,7 @@ type Config struct {
 	SlackAppToken string `env:"SLACK_APP_TOKEN, required"`
 	SlackBotToken string `env:"SLACK_BOT_TOKEN, required"`
 	OwnerID       string `env:"SLACK_OWNER_ID, required"` // 答える相手
+	Reaction      string `env:"SLAC_REACTION, default=eyes"`
 
 	Claude Claude
 }
@@ -46,6 +48,10 @@ func load(ctx context.Context, l envconfig.Lookuper) (Config, error) {
 		if v.value == "" {
 			return Config{}, fmt.Errorf("%s is empty", v.name)
 		}
+	}
+	cfg.Reaction = strings.Trim(cfg.Reaction, ":") // Slack の API は、コロンを付けない名前で受け取る
+	if cfg.Reaction == "" {
+		cfg.Reaction = "eyes"
 	}
 	if cfg.Claude.Timeout <= 0 {
 		return Config{}, errors.New("SLAC_CLAUDE_TIMEOUT must be positive")

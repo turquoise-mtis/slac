@@ -13,7 +13,7 @@ import (
 // toolsJSON は、ツールを2回使ってから答えたときの stream-json の出力。
 // 2回目のツールは失敗する。slac が読まないイベントと、content が文字列の user のイベントも混ぜる。
 const toolsJSON = `{"type":"system","subtype":"init","session_id":"s-1","tools":["Bash","Read"]}
-{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls","description":"List files"}}]},"parent_tool_use_id":null}
 {"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a.txt","is_error":false}]}}
 {"type":"user","message":{"content":"文字列の content"}}
@@ -25,13 +25,13 @@ func TestReadStream(t *testing.T) {
 	t.Run("ツールの始め（tool_use）と終わり（tool_result）を、出た順に知らせ、最後の result を返す", func(t *testing.T) {
 		var got []bot.ToolEvent
 
-		res, err := readStream(strings.NewReader(toolsJSON), func(ev bot.ToolEvent) { got = append(got, ev) })
+		res, err := readStream(strings.NewReader(toolsJSON), func(ev bot.ToolEvent) { got = append(got, ev) }, places{})
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		want := []bot.ToolEvent{
-			{ID: "toolu_1", Name: "Bash"},
+			{ID: "toolu_1", Name: "Bash", Description: "List files"},
 			{ID: "toolu_1", Done: true},
 			{ID: "toolu_2", Name: "mcp__claude_ai_Slack__slack_read_thread"},
 			{ID: "toolu_2", Done: true, Failed: true},
@@ -45,10 +45,37 @@ func TestReadStream(t *testing.T) {
 		}
 	})
 
+	t.Run("入力からは、Bash の説明と、Read、Edit、Write のファイルのパスだけを知らせる。パスは作業ディレクトリかホームからにする", func(t *testing.T) {
+		out := `{"type":"assistant","message":{"content":[
+{"type":"tool_use","id":"u1","name":"Read","input":{"file_path":"/work/fourth/README.md","limit":10}},
+{"type":"tool_use","id":"u2","name":"Write","input":{"file_path":"/home/me/.claude/x.md","content":"秘密"}},
+{"type":"tool_use","id":"u3","name":"Edit","input":{"file_path":"/tmp/a.txt","old_string":"a","new_string":"b"}},
+{"type":"tool_use","id":"u4","name":"mcp__jira__create_issue","input":{"description":"課題の本文"}},
+{"type":"tool_use","id":"u5","name":"Bash","input":{"command":"ls","description":{"not":"a string"}}}
+]}}`
+		var got []bot.ToolEvent
+
+		_, err := readStream(strings.NewReader(out), func(ev bot.ToolEvent) { got = append(got, ev) }, places{dir: "/work", home: "/home/me"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := []bot.ToolEvent{
+			{ID: "u1", Name: "Read", Path: "fourth/README.md"},
+			{ID: "u2", Name: "Write", Path: "~/.claude/x.md"},
+			{ID: "u3", Name: "Edit", Path: "/tmp/a.txt"},
+			{ID: "u4", Name: "mcp__jira__create_issue"}, // ほかのツールの description は読まない
+			{ID: "u5", Name: "Bash"},                    // 入力の形が違っても、名前だけで知らせる
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("知らせたこと (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("result が2つあれば、後のほうを返す（バックグラウンドで動かした処理の知らせで、次のターンが始まったとき）", func(t *testing.T) {
 		out := `{"type":"result","result":"前の回答","session_id":"s-1"}` + "\n" + `{"type":"result","result":"後の回答","session_id":"s-1"}`
 
-		res, err := readStream(strings.NewReader(out), func(bot.ToolEvent) {})
+		res, err := readStream(strings.NewReader(out), func(bot.ToolEvent) {}, places{})
 
 		if err != nil || res == nil || res.Result != "後の回答" {
 			t.Errorf("readStream = (%+v, %v), want 後の回答", res, err)
@@ -56,7 +83,7 @@ func TestReadStream(t *testing.T) {
 	})
 
 	t.Run("result がなければ nil を返す", func(t *testing.T) {
-		res, err := readStream(strings.NewReader(`{"type":"system","subtype":"init"}`), func(bot.ToolEvent) {})
+		res, err := readStream(strings.NewReader(`{"type":"system","subtype":"init"}`), func(bot.ToolEvent) {}, places{})
 
 		if res != nil || err != nil {
 			t.Errorf("readStream = (%+v, %v), want (nil, nil)", res, err)
@@ -64,12 +91,32 @@ func TestReadStream(t *testing.T) {
 	})
 
 	t.Run("JSON でない出力なら、そこで読むのをやめてエラーを返す", func(t *testing.T) {
-		_, err := readStream(strings.NewReader("Error: something\n"), func(bot.ToolEvent) {})
+		_, err := readStream(strings.NewReader("Error: something\n"), func(bot.ToolEvent) {}, places{})
 
 		if err == nil {
 			t.Error("err = nil, want an error")
 		}
 	})
+}
+
+func TestPlacesShow(t *testing.T) {
+	pl := places{dir: "/home/me/work", home: "/home/me"}
+	for _, tt := range []struct {
+		pl         places
+		path, want string
+	}{
+		{pl, "/home/me/work/fourth/myapp/README.md", "fourth/myapp/README.md"},                        // 作業ディレクトリの下
+		{pl, "/home/me/.claude/skills/commit-push/SKILL.md", "~/.claude/skills/commit-push/SKILL.md"}, // ホームの下
+		{pl, "/home/me/work2/a.go", "~/work2/a.go"},                                                   // 名前の頭が同じだけの隣のディレクトリは、作業ディレクトリの下ではない
+		{pl, "/home/me/work", "~/work"},                                                               // 作業ディレクトリそのもの
+		{pl, "/tmp/a.txt", "/tmp/a.txt"},                                                              // どちらの下でもなければそのまま
+		{places{}, "/home/me/a.go", "/home/me/a.go"},                                                  // 場所が分からなければそのまま
+		{places{dir: "/home/me/work/"}, "/home/me/work/a.go", "a.go"},                                 // 作業ディレクトリの末尾に / があっても同じ
+	} {
+		if got := tt.pl.show(tt.path); got != tt.want {
+			t.Errorf("%+v.show(%q) = %q, want %q", tt.pl, tt.path, got, tt.want)
+		}
+	}
 }
 
 func TestAnswer(t *testing.T) {

@@ -31,7 +31,7 @@ func (c *Conn) Post(ctx context.Context, channel, threadTS, text string) error {
 }
 
 // cutNote は、切った文の末尾に足す断り書き。
-const cutNote = "\n\n（長いので切りました）"
+const cutNote = "\n\n(truncated because it was too long)"
 
 func truncate(s string, n int) string {
 	if r := []rune(s); len(r) > n {

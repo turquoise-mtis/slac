@@ -28,14 +28,14 @@ func env(extra map[string]*string) envconfig.Lookuper {
 }
 
 func TestLoad(t *testing.T) {
-	t.Run("必須の3つだけなら、claude の設定は既定の値になる", func(t *testing.T) {
+	t.Run("必須の3つだけなら、リアクションと claude の設定は既定の値になる", func(t *testing.T) {
 		cfg, err := load(t.Context(), env(nil))
 
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := Config{
-			SlackAppToken: "xapp-1", SlackBotToken: "xoxb-1", OwnerID: "U1",
+			SlackAppToken: "xapp-1", SlackBotToken: "xoxb-1", OwnerID: "U1", Reaction: "eyes",
 			Claude: Claude{Timeout: 10 * time.Minute},
 		}
 		if diff := cmp.Diff(want, cfg); diff != "" {
@@ -56,6 +56,26 @@ func TestLoad(t *testing.T) {
 		want := Claude{Timeout: 90 * time.Second, Args: []string{"--model", "opus"}, DisallowedTools: []string{"Bash", "Edit"}}
 		if diff := cmp.Diff(want, cfg.Claude); diff != "" {
 			t.Errorf("claude の設定 (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("SLAC_REACTION で、受け付けた投稿に付けるリアクションを変えられる。コロンで囲んでもよい", func(t *testing.T) {
+		for _, v := range []string{"hourglass", ":hourglass:"} {
+			cfg, err := load(t.Context(), env(map[string]*string{"SLAC_REACTION": new(v)}))
+
+			if err != nil || cfg.Reaction != "hourglass" {
+				t.Errorf("SLAC_REACTION=%s: (%q, %v), want hourglass", v, cfg.Reaction, err)
+			}
+		}
+	})
+
+	t.Run("SLAC_REACTION が空なら（コロンだけでも）、既定の eyes にする", func(t *testing.T) {
+		for _, v := range []string{"", "::"} {
+			cfg, err := load(t.Context(), env(map[string]*string{"SLAC_REACTION": new(v)}))
+
+			if err != nil || cfg.Reaction != "eyes" {
+				t.Errorf("SLAC_REACTION=%q: (%q, %v), want eyes", v, cfg.Reaction, err)
+			}
 		}
 	})
 

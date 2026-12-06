@@ -27,7 +27,8 @@ type Options struct {
 
 // Client は、Options のとおりに claude -p を動かす。
 type Client struct {
-	opts Options
+	opts   Options
+	places places
 }
 
 // reservedArgs は、slac が自分で付ける引数（と、会話の扱いを変える引数）。
@@ -46,7 +47,10 @@ func New(opts Options) (*Client, error) {
 			return nil, fmt.Errorf("claude arg %s is set by slac and cannot be overridden", name)
 		}
 	}
-	return &Client{opts: opts}, nil
+	// claude は slac の作業ディレクトリで動く（cmd.Dir を決めない）
+	dir, _ := os.Getwd()
+	home, _ := os.UserHomeDir()
+	return &Client{opts: opts, places: places{dir: dir, home: home}}, nil
 }
 
 // noSession は、--resume に渡した ID の会話がないときに、claude が stderr に出す文。
@@ -128,7 +132,7 @@ func (c *Client) run(ctx context.Context, q bot.Question) (string, error) {
 		waited <- err
 	}()
 
-	res, readErr := readStream(pr, q.OnTool)
+	res, readErr := readStream(pr, q.OnTool, c.places)
 	_, _ = io.Copy(io.Discard, pr) // 読むのをやめた残りを捨てる。読まないと claude の出力が詰まり、Wait が戻らない
 	runErr := <-waited
 

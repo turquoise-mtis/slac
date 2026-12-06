@@ -11,8 +11,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
-// testConfig は、テストで使う Bot の設定。答える相手は UOWNER、Bot 自身は UBOT、claude の上限は10分。
-var testConfig = Config{Owner: "UOWNER", BotID: "UBOT", Timeout: 10 * time.Minute}
+// testConfig は、テストで使う Bot の設定。答える相手は UOWNER、Bot 自身は UBOT、claude の上限は10分、リアクションは eyes。
+var testConfig = Config{Owner: "UOWNER", BotID: "UBOT", Timeout: 10 * time.Minute, Reaction: "eyes"}
 
 // newPoster は、何を頼まれても成功する Poster の偽物を返す。回答のメッセージを始めると stream を返す。
 func newPoster(stream *StreamMock) *PosterMock {
@@ -119,6 +119,18 @@ func TestHandle(t *testing.T) {
 		}
 	})
 
+	t.Run("設定で変えたリアクションを付ける", func(t *testing.T) {
+		poster := newPoster(newStream())
+		cfg := testConfig
+		cfg.Reaction = "hourglass"
+
+		New(cfg, poster, newAsker("答えです", nil)).Handle(t.Context(), Message{Channel: "D1", TS: "2.0", User: "UOWNER", Text: "質問"})
+
+		if diff := cmp.Diff([]reaction{{"D1", "2.0", "hourglass"}}, reactionsOf(poster)); diff != "" {
+			t.Errorf("リアクション (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("スレッドの中の返信は、メンションを消し、そのスレッドの会話の続きとして聞く", func(t *testing.T) {
 		poster, asker := newPoster(newStream()), newAsker("答えです", nil)
 
@@ -166,7 +178,7 @@ func TestHandle(t *testing.T) {
 
 		New(testConfig, poster, newAsker("", context.DeadlineExceeded)).Handle(t.Context(), Message{Channel: "D1", TS: "2.0", User: "UOWNER", Text: "質問"})
 
-		if diff := cmp.Diff([]post{{"D1", "2.0", "エラー：10分で終わらなかったので止めました"}}, postsOf(poster)); diff != "" {
+		if diff := cmp.Diff([]post{{"D1", "2.0", "Error: stopped because it did not finish within 10 minutes"}}, postsOf(poster)); diff != "" {
 			t.Errorf("投稿 (-want +got):\n%s", diff)
 		}
 	})
@@ -176,7 +188,7 @@ func TestHandle(t *testing.T) {
 
 		New(testConfig, poster, newAsker("", errors.New("Error: not logged in"))).Handle(t.Context(), Message{Channel: "D1", TS: "2.0", User: "UOWNER", Text: "質問"})
 
-		if diff := cmp.Diff([]post{{"D1", "2.0", "エラー：Error: not logged in"}}, postsOf(poster)); diff != "" {
+		if diff := cmp.Diff([]post{{"D1", "2.0", "Error: Error: not logged in"}}, postsOf(poster)); diff != "" {
 			t.Errorf("投稿 (-want +got):\n%s", diff)
 		}
 	})
@@ -187,7 +199,7 @@ func TestHandle(t *testing.T) {
 
 		New(testConfig, poster, newAsker("", errors.New(long))).Handle(t.Context(), Message{Channel: "D1", TS: "2.0", User: "UOWNER", Text: "質問"})
 
-		want := "エラー：" + strings.Repeat("a", maxErrorRunes) + "…"
+		want := "Error: " + strings.Repeat("a", maxErrorRunes) + "…"
 		if diff := cmp.Diff([]post{{"D1", "2.0", want}}, postsOf(poster)); diff != "" {
 			t.Errorf("投稿 (-want +got):\n%s", diff)
 		}
@@ -201,7 +213,7 @@ func TestHandle(t *testing.T) {
 
 		want := []post{
 			{"D1", "2.0", "答えです"},
-			{"D1", "2.0", "エラー：回答を投稿できませんでした（msg_too_long）"},
+			{"D1", "2.0", "Error: could not post the answer (msg_too_long)"},
 		}
 		if diff := cmp.Diff(want, postsOf(poster)); diff != "" {
 			t.Errorf("投稿 (-want +got):\n%s", diff)
@@ -266,7 +278,7 @@ func TestHandleWithTools(t *testing.T) {
 
 			New(testConfig, newPoster(stream), asker).Handle(t.Context(), Message{Channel: "D1", TS: "2.0", User: "UOWNER", Text: "質問"})
 
-			want := []finishCall{{Tasks: []Task{{ID: "t1", Title: "Bash", Status: TaskFailed}}, Text: "エラー：10分で終わらなかったので止めました"}}
+			want := []finishCall{{Tasks: []Task{{ID: "t1", Title: "Bash", Status: TaskFailed}}, Text: "Error: stopped because it did not finish within 10 minutes"}}
 			if diff := cmp.Diff(want, finishCallsOf(stream)); diff != "" {
 				t.Errorf("回答のメッセージを確定した呼び出し (-want +got):\n%s", diff)
 			}
@@ -321,7 +333,8 @@ func TestDurationText(t *testing.T) {
 		d    time.Duration
 		want string
 	}{
-		{10 * time.Minute, "10分"},
+		{10 * time.Minute, "10 minutes"},
+		{time.Minute, "1 minute"},
 		{90 * time.Second, "1m30s"}, // 分で割り切れなければ Go の書き方
 		{30 * time.Second, "30s"},
 	} {
