@@ -15,7 +15,8 @@ Slack の DM かメンションを受けて、手元の `claude -p` に答えさ
 ## 安全のために変えないこと
 slac は、自分の PC の Claude Code を Slack から動かす。次の守りを弱める変更は、実装する前にユーザーに相談する。理由は README の Safeguards と Limitations にある。
 - 起動の直後に `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、Slack の2つのトークンを環境変数から消す（`main.go`）
-- `claude -p` では、Slack にメッセージを送るツールを常に拒否する（`internal/claude` の `slackSendTools`）
+- `claude -p` には、slac の設定（`internal/claude/settings.json`）を常に `--settings` で渡し、利用者が `SLAC_CLAUDE_ARGS` で上書きできないようにする（`internal/claude` の `reservedArgs`）
+- `claude -p` では、Slack にメッセージを送るツールを常に拒否する（`internal/claude/settings.json` の deny。消すと `TestSettings` が落ちる）
 - オーナー（`SLACK_OWNER_ID`）の投稿にだけ答え、Bot の投稿と編集した投稿には答えない（`internal/bot` の `ignored`）
 - Socket Mode で PC から外へつなぐだけにし、外から受け付けるポートを作らない
 - Bot の権限（スコープ）は `app_mentions:read`、`im:history`、`chat:write`、`reactions:write` の4つだけにする

@@ -1,7 +1,9 @@
 package claude
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/signal"
@@ -111,12 +113,21 @@ func (r record) interrupted() bool {
 	return err == nil
 }
 
-// baseArgs は、質問ごとに必ず付く引数。出力は stream-json で、Slack に送るツールを拒否し、確認を待たない。
+// settingsArg は、--settings に渡るはずの値。埋め込んだ settings.json を1行にしたもの。
+var settingsArg = func() string {
+	var b bytes.Buffer
+	if err := json.Compact(&b, settingsJSON); err != nil {
+		panic(err)
+	}
+	return b.String()
+}()
+
+// baseArgs は、質問ごとに必ず付く引数。出力は stream-json で、確認を待たず、slac の設定を渡す。
 var baseArgs = []string{
 	"-p",
 	"--output-format", "stream-json", "--verbose",
-	"--disallowedTools", "mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Slack__slack_schedule_message",
 	"--permission-prompts", "none",
+	"--settings", settingsArg,
 }
 
 // okJSON は、本物の result のイベントから要らない欄を除いたもの。形が変わっていないかは、次で本物を見て比べる：
@@ -164,7 +175,7 @@ func TestAsk(t *testing.T) {
 		}
 	})
 
-	t.Run("拒否するツールを足し、システムプロンプトと設定の引数を、slac の引数の後ろに付ける", func(t *testing.T) {
+	t.Run("拒否するツールを書いたときだけ --disallowedTools を付け、システムプロンプトと設定の引数を、slac の引数の後ろに付ける", func(t *testing.T) {
 		rec := fakeClaude{stdout: okJSON}.install(t)
 		opts := Options{Timeout: time.Minute, Args: []string{"--model", "opus"}, DisallowedTools: []string{"Bash"}}
 
@@ -175,8 +186,9 @@ func TestAsk(t *testing.T) {
 		want := []string{
 			"-p",
 			"--output-format", "stream-json", "--verbose",
-			"--disallowedTools", "mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Slack__slack_schedule_message,Bash",
 			"--permission-prompts", "none",
+			"--settings", settingsArg,
+			"--disallowedTools", "Bash",
 			"--append-system-prompt", "Slack で答える",
 			"--model", "opus",
 			"--session-id", "s-1",
@@ -260,6 +272,7 @@ func TestNew(t *testing.T) {
 			{"--output-format", "text"},
 			{"--input-format", "stream-json"},
 			{"--disallowed-tools", "Read"},
+			{"--settings", "{}"},
 			{"--append-system-prompt", "x"},
 			{"--resume=s-1"}, // = でつないでも同じ
 			{"--session-id", "s-1"},
@@ -275,6 +288,42 @@ func TestNew(t *testing.T) {
 	t.Run("ほかの引数は書ける", func(t *testing.T) {
 		if _, err := New(Options{Timeout: time.Minute, Args: []string{"--model", "opus"}}); err != nil {
 			t.Errorf("New(Args: --model opus) = %v, want nil", err)
+		}
+	})
+}
+
+func TestSettings(t *testing.T) {
+	var settings struct {
+		Permissions struct {
+			DisableBypassPermissionsMode string   `json:"disableBypassPermissionsMode"`
+			Deny                         []string `json:"deny"`
+		} `json:"permissions"`
+		Sandbox struct {
+			Enabled bool `json:"enabled"`
+		} `json:"sandbox"`
+	}
+	if err := json.Unmarshal(settingsJSON, &settings); err != nil {
+		t.Fatalf("settings.json を読めない: %v", err)
+	}
+
+	t.Run("Slack に投稿するツール（送る、予約する、ファイルを共有する）を deny で拒否する（コネクタの投稿で、Bot が自分を呼ぶループを防ぐ）", func(t *testing.T) {
+		for _, tool := range []string{
+			"mcp__claude_ai_Slack__slack_send_message",
+			"mcp__claude_ai_Slack__slack_schedule_message",
+			"mcp__claude_ai_Slack__slack_complete_file_upload",
+		} {
+			if !slices.Contains(settings.Permissions.Deny, tool) {
+				t.Errorf("deny に %s がない", tool)
+			}
+		}
+	})
+
+	t.Run("bypass で動かせないようにし、サンドボックスをオンにする", func(t *testing.T) {
+		if got := settings.Permissions.DisableBypassPermissionsMode; got != "disable" {
+			t.Errorf("disableBypassPermissionsMode = %q, want disable", got)
+		}
+		if !settings.Sandbox.Enabled {
+			t.Error("sandbox.enabled = false, want true")
 		}
 	})
 }
