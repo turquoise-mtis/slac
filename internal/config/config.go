@@ -28,7 +28,7 @@ type Config struct {
 type Claude struct {
 	Timeout         time.Duration `env:"SLAC_CLAUDE_TIMEOUT, default=10m"` // claude 1回の上限
 	Args            []string      `env:"SLAC_CLAUDE_ARGS"`                 // claude に足す引数（-p などは書けない）
-	DisallowedTools []string      `env:"SLAC_DISALLOWED_TOOLS"`            // Slack の送るツールに足して拒否するツール
+	DisallowedTools []string      `env:"SLAC_DISALLOWED_TOOLS"`            // 拒否するツール
 }
 
 // Load は、環境変数から設定を読む。

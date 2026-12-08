@@ -5,6 +5,8 @@ package claude
 import (
 	"bytes"
 	"context"
+	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,23 +24,31 @@ import (
 type Options struct {
 	Timeout         time.Duration // 1回の上限。固まった claude が、そのスレッドの次の質問と、同時に動かす枠を塞ぎ続けないため
 	Args            []string      // claude に足す引数。slac が付ける引数の後ろに付ける
-	DisallowedTools []string      // Slack の送るツールに足して拒否するツール
+	DisallowedTools []string      // 拒否するツール
 }
 
 // Client は、Options のとおりに claude -p を動かす。
 type Client struct {
-	opts   Options
-	places places
+	opts     Options
+	settings string // --settings で渡す slac の設定
+	places   places
 }
 
 // reservedArgs は、slac が自分で付ける引数（と、会話の扱いを変える引数）。
-// opts.Args で上書きすると、出力の JSON が読めなくなったり、Slack の送るツールの拒否が外れたり、会話の続きが崩れたりするので、書けないようにする。
+// opts.Args で上書きすると、出力の JSON が読めなくなったり、slac の設定（Slack の送るツールの拒否など）が外れたり、会話の続きが崩れたりするので、書けないようにする。
 // --fork-session は続けるたびに session ID を変え、--no-session-persistence は会話を記録しないので、どちらもスレッドの続きが切れる。
 var reservedArgs = []string{
-	"-p", "--print", "--output-format", "--input-format", "--disallowedTools", "--disallowed-tools", "--permission-prompts",
+	"-p", "--print", "--output-format", "--input-format", "--disallowedTools", "--disallowed-tools", "--permission-prompts", "--settings",
 	"-r", "--resume", "-c", "--continue", "--session-id", "--fork-session", "--no-session-persistence",
 	"--append-system-prompt", "--append-system-prompt-file",
 }
+
+// settingsJSON は、claude に --settings で渡す slac の設定。bypass で動かさない、deny（秘密のファイル、危ないコマンド、Slack の送るツール）、サンドボックスをオンにする、の3つ。
+// --settings は managed settings の次に強いので、利用者の ~/.claude や起動したディレクトリの設定では緩められない（deny は、それらの deny に足される）。
+// 書いていないもの（allow、サンドボックスの allowedDomains など）は、ふだんの設定がそのまま効く。
+//
+//go:embed settings.json
+var settingsJSON []byte
 
 // New は、opts で claude -p を動かす Client を返す。opts.Args に reservedArgs があればエラーを返す。
 func New(opts Options) (*Client, error) {
@@ -47,10 +57,15 @@ func New(opts Options) (*Client, error) {
 			return nil, fmt.Errorf("claude arg %s is set by slac and cannot be overridden", name)
 		}
 	}
+	// 1つの引数として渡すので、改行と空白を除いて1行にする（ps などで見たときも1行に収まる）
+	var settings bytes.Buffer
+	if err := json.Compact(&settings, settingsJSON); err != nil {
+		return nil, fmt.Errorf("read settings.json: %w", err)
+	}
 	// claude は slac の作業ディレクトリで動く（cmd.Dir を決めない）
 	dir, _ := os.Getwd()
 	home, _ := os.UserHomeDir()
-	return &Client{opts: opts, places: places{dir: dir, home: home}}, nil
+	return &Client{opts: opts, settings: settings.String(), places: places{dir: dir, home: home}}, nil
 }
 
 // noSession は、--resume に渡した ID の会話がないときに、claude が stderr に出す文。
@@ -81,22 +96,19 @@ func (c *Client) Ask(ctx context.Context, q bot.Question) (string, error) {
 	return reply, err
 }
 
-// slackSendTools は、設定に関係なく常に拒否する Slack コネクタの送るツール。
-// コネクタは本人として投稿するので、照合を通って Bot がまた答え、ループになりうる。
-var slackSendTools = []string{
-	"mcp__claude_ai_Slack__slack_send_message",
-	"mcp__claude_ai_Slack__slack_schedule_message",
-}
-
 // run は、claude -p を1回動かし、回答を返す。q.Resume なら --resume で q.SessionID の続きを、でなければ --session-id で q.SessionID を始める。
 func (c *Client) run(ctx context.Context, q bot.Question) (string, error) {
-	// 権限は、ふだんの Claude Code と同じ設定（モード、allow・deny、サンドボックス、MCP）に従う。足すのは slac ならではの2つだけ。
+	// 権限は、ふだんの Claude Code の設定に、slac の設定（settings.json）を重ねたものに従う。確認が要る操作は、答える人がいないので待たずに断る。
+	// Slack の送るツールは settings.json の deny で拒否する。コネクタは本人として投稿するので、照合を通って Bot がまた答え、ループになりうる。
 	// 途中で使ったツールを知るため、出力は stream-json にする（-p では --verbose が要る）。
 	args := []string{
 		"-p",
 		"--output-format", "stream-json", "--verbose",
-		"--disallowedTools", strings.Join(slices.Concat(slackSendTools, c.opts.DisallowedTools), ","),
 		"--permission-prompts", "none",
+		"--settings", c.settings,
+	}
+	if len(c.opts.DisallowedTools) > 0 {
+		args = append(args, "--disallowedTools", strings.Join(c.opts.DisallowedTools, ","))
 	}
 	if q.SystemPrompt != "" {
 		args = append(args, "--append-system-prompt", q.SystemPrompt)

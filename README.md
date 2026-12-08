@@ -12,7 +12,7 @@ Slack の DM かメンションで質問すると、手元の claude -p（Claude
   - slac の設定は、bypass で動かさない、deny（秘密のファイル、危ないコマンド、Slack の送るツール）、サンドボックスをオンにする、の3つです。
   - それ以外（allow、サンドボックスの allowedDomains・allowRead・allowWrite、MCP など）は、ふだんの設定がそのまま効きます。
   - 権限のモードは auto を想定しています。~/.claude/settings.json の permissions.defaultMode を auto にするか、SLAC_CLAUDE_ARGS に --permission-mode,auto を書いてください（claude -p は、モードを決めていないと Manual で始まります）。
-- 何を読み書き・実行できるかは、その設定に任せていて、slac 自身では止めません。ホームの .ssh や .env など、読ませたくない場所は permissions.deny に Read(~/.ssh/**) のように、Bash からも読ませないなら sandbox.filesystem.denyRead にも書いておいてください。
+- slac の deny で止めるのは、よくある秘密のファイル（~/.ssh、~/.aws、.env など）だけです。ほかに読ませたくない場所は、ふだんの permissions.deny に Read(~/secrets/**) のように、Bash からも読ませないなら sandbox.filesystem.denyRead にも書いておいてください。
 - ~/.claude の設定と、起動したディレクトリの CLAUDE.md や .claude/settings.json（フック、env、apiKeyHelper）はそのまま効き、フックのコマンドは信頼の確認なしに走ります（claude -p は信頼の確認を出しません）。
 - そのため、自分で書いたリポジトリなど、信頼できる所でだけ起動してください。使う前に [Limitations](#limitations) も読んでください。
 
@@ -74,7 +74,7 @@ slac 自身で試すなら、slac のディレクトリで (source .env && go ru
 | SLAC_REACTION | | eyes | 受け付けた投稿に付けるリアクションの絵文字の名前（hourglass など）。:eyes: のようにコロンで囲んでもよい |
 | SLAC_MAX_CONCURRENCY | | 10 | 全体で同時に動かす claude の数。1 なら1つずつ答える。同じスレッドの質問は、これに関係なく1つずつ、送った順に答える |
 | SLAC_CLAUDE_TIMEOUT | | 10m | claude 1回の上限。15m、90s のように書く |
-| SLAC_CLAUDE_ARGS | | なし | claude に足す引数をカンマ区切りで（例：--model,opus）。slac が付ける -p、--output-format、--input-format、--disallowedTools、--permission-prompts、--append-system-prompt、--resume、--session-id など、会話の扱いを変える --continue、--fork-session、--no-session-persistence を書くと起動しない |
+| SLAC_CLAUDE_ARGS | | なし | claude に足す引数をカンマ区切りで（例：--model,opus）。slac が付ける -p、--output-format、--input-format、--disallowedTools、--permission-prompts、--settings、--append-system-prompt、--resume、--session-id など、会話の扱いを変える --continue、--fork-session、--no-session-persistence を書くと起動しない |
 | SLAC_DISALLOWED_TOOLS | | なし | 拒否するツールをカンマ区切りで。Slack コネクタの送るツールは、書かなくても常に拒否する |
 
 一覧はカンマで区切るので、カンマを含む値（長い文など）は SLAC_CLAUDE_ARGS では渡せません。
@@ -84,11 +84,12 @@ slac 自身で試すなら、slac のディレクトリで (source .env && go ru
 | 対策 | 目的 | 場所 |
 |---|---|---|
 | オーナーにだけ答える | 他人にサブスクを使わせない。Bot 自身の回答や編集の通知に反応しない | internal/slackio の toMessage、internal/bot の ignored |
-| Slack コネクタの送るツールを使わせない（--disallowedTools） | Slack コネクタを通って Bot が自分を呼ぶループを防ぐ | internal/claude の Ask |
+| slac の設定を --settings で渡す（bypass で動かさない、deny を足す、サンドボックスをオンにする） | 利用者のふだんの設定が緩くても、Slack から頼まれた作業を、これより緩い設定で動かさない | internal/claude/settings.json、internal/claude の Ask |
+| Slack コネクタの送るツールを使わせない（settings.json の deny） | Slack コネクタを通って Bot が自分を呼ぶループを防ぐ | internal/claude/settings.json |
 | 確認が要る操作は、待たずに拒否する（--permission-prompts none） | 答える人のいない確認で、時間切れまで止まらないようにする（それ以外はモードが決める） | internal/claude の Ask |
 | API キーと Slack のトークンを claude に渡さない | シェルから引き継いだ ANTHROPIC_API_KEY と ANTHROPIC_AUTH_TOKEN で、意図せず従量課金にしない。SLACK_APP_TOKEN と SLACK_BOT_TOKEN を、claude とフックの環境変数に残さない | main.go の main |
 
-Slack コネクタの送るツールを使わせないのは、ループを防ぐためです。claude がコネクタでスレッドや Bot に投稿すると、その投稿はオーナー本人の名前で出るので照合を通り、Bot がまた答えてしまいます。拒否するのは claude.ai の Slack コネクタの slack_send_message と slack_schedule_message だけで、Slack の検索や読み取りなど、ほかの MCP のツールはふだんどおり使えます。
+Slack コネクタの送るツールを使わせないのは、ループを防ぐためです。claude がコネクタでスレッドや Bot に投稿すると、その投稿はオーナー本人の名前で出るので照合を通り、Bot がまた答えてしまいます。拒否するのは claude.ai の Slack コネクタの slack_send_message と slack_schedule_message、slack_complete_file_upload（ファイルをスレッドに共有すると、添えたコメントが本人の投稿として出る）だけで、Slack の検索や読み取りなど、ほかの MCP のツールはふだんどおり使えます。
 
 ## Limitations
 
@@ -96,7 +97,8 @@ Slack コネクタの送るツールを使わせないのは、ループを防�
 |---|---|
 | 回答の中身の確認 | 回答に <!here> や <!channel> が入ると、チャンネルの全員に通知が飛びうる。claude が読んだ .env などの秘密も、そのまま投稿する |
 | 読み書きと実行の制限 | deny やサンドボックスで止めていない操作は、モード（auto など）が許せば行われる。起動したディレクトリの外のファイルも読みうる。Slack に出るのはツールの名前と、Bash の説明、ファイルのパスだけで、書き換えやコマンドの中身は見えないので、頼んだ後は git status などで確かめる。Bash の説明は claude が書く文で、実際のコマンドと合っているとは限らない |
-| Bot 専用の claude の設定 | ~/.claude と、起動したディレクトリの CLAUDE.md、.claude/settings.json、.mcp.json がそのまま効く。フックのコマンドは信頼の確認なしに走り、.mcp.json の MCP サーバーも確認なしにつながる。 |
+| Bot 専用の claude の設定 | slac が足すのは settings.json の締める設定だけで、~/.claude と、起動したディレクトリの CLAUDE.md、.claude/settings.json、.mcp.json はそのまま効く。フックのコマンドは信頼の確認なしに走り、.mcp.json の MCP サーバーも確認なしにつながる。 |
+| サンドボックスなしで動かす | slac の設定でサンドボックスをオンにし、始められなければ claude を動かさない（failIfUnavailable）。サンドボックスを使えない環境では、質問に答えられない |
 | ログインや版の事前の確認 | ログイン切れは、質問して初めて「Error:」で分かる。claude の版が変わってフラグが効かなくなっても、気づかない |
 | 追加課金の停止 | usage credits がオンだと、上限の後は追加課金になりうる |
 | 途中経過をすべて出す | ツールのカードは1つの回答に6枚まで（6枚目は「Other tools (N)」で、開くと最初の30回分が並ぶ）。カードの見出しは100字で切る。カードを出し始めてから10分を過ぎると、Slack がメッセージを打ち切るので、回答はふつうの投稿で出る。「Other tools」の行が多く、回答がとても長いときも、Slack がカードの下に足すのを断るので、回答はふつうの投稿で出る |
@@ -120,7 +122,7 @@ Slack ──(WebSocket)────▶ slackio の receive
                            全体の枠（SLAC_MAX_CONCURRENCY）が空くのを待つ → スレッドから session ID を決める → 作業中の印（Poster.SetStatus）
                            → システムプロンプトを組み立てる
                          claude の Ask（bot から見ると Asker）
-                           claude -p --output-format stream-json --verbose（新しいスレッドなら --session-id、続きなら --resume。続きの会話がなければ --session-id で始め直す）、質問は stdin、上限で止める
+                           claude -p --output-format stream-json --verbose --settings（slac の設定）（新しいスレッドなら --session-id、続きなら --resume。続きの会話がなければ --session-id で始め直す）、質問は stdin、上限で止める
                            出力のイベントを順に読み、ツールの始めと終わりを bot に知らせる（ツールの入力は、Bash の description と、Read・Edit・Write の file_path だけを読む）
                            システムプロンプトは --append-system-prompt で渡す
                          bot の progress（ツールを使ったときだけ）
@@ -140,7 +142,7 @@ Slack ──(WebSocket)────▶ slackio の receive
 | main.go | 設定を読み、部品を作ってつなぐだけ |
 | internal/config | 設定（環境変数の名前を知っているのはここだけ） |
 | internal/slackio | Slack を呼ぶ唯一の場所（接続、受信と変換、投稿、リアクション、作業中の印、回答のストリーミング）。回数の上限に当たらないよう、chat.appendStream は全体で0.7秒に1回までに抑え、Slack が 429（Too Many Requests）を返したら、Retry-After の秒数だけ待って1回だけ送り直す |
-| internal/claude | claude -p を起動する唯一の場所（引数、実行、stream-json の読み取り） |
+| internal/claude | claude -p を起動する唯一の場所（引数、slac の設定の settings.json、実行、stream-json の読み取り） |
 | internal/bot | 中核（捨てる判定、スレッドと会話の対応、スレッドごとの列と同時に動かす数の上限、途中経過のタスク、システムプロンプト）。Slack も claude も知らず、Poster と Asker だけを見る |
 
 システムプロンプト（internal/bot/system-prompt.md）で、Slack のスレッドで答えていること、回答の形（結論を1行目に、長さの目安など）、Slack に送るツールは使えないことを claude に伝えます。あわせて、今のスレッドの channel と thread_ts を伝えるので、claude は Slack の読み取りのツールで、スレッドの前の流れやほかの人の発言を読めます。
