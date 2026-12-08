@@ -18,6 +18,8 @@ type Config struct {
 	SlackBotToken string `env:"SLACK_BOT_TOKEN, required"`
 	OwnerID       string `env:"SLACK_OWNER_ID, required"` // 答える相手
 	Reaction      string `env:"SLAC_REACTION, default=eyes"`
+	// MaxConcurrency は、全体で同時に動かす claude の数の上限。
+	MaxConcurrency int `env:"SLAC_MAX_CONCURRENCY, default=10"`
 
 	Claude Claude
 }
@@ -52,6 +54,9 @@ func load(ctx context.Context, l envconfig.Lookuper) (Config, error) {
 	cfg.Reaction = strings.Trim(cfg.Reaction, ":") // Slack の API は、コロンを付けない名前で受け取る
 	if cfg.Reaction == "" {
 		cfg.Reaction = "eyes"
+	}
+	if cfg.MaxConcurrency <= 0 {
+		return Config{}, errors.New("SLAC_MAX_CONCURRENCY must be positive")
 	}
 	if cfg.Claude.Timeout <= 0 {
 		return Config{}, errors.New("SLAC_CLAUDE_TIMEOUT must be positive")

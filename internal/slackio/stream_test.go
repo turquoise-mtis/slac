@@ -1,6 +1,7 @@
 package slackio
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -8,9 +9,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/slack-go/slack"
+	"golang.org/x/time/rate"
 
 	"github.com/turquoise-mtis/slac/internal/bot"
 )
@@ -28,7 +31,7 @@ type request struct {
 	form   map[string]any // フォームの欄。chunks は JSON の文字列で届くので、読んだもの（キーの順に左右されずに比べるため）
 }
 
-// newFakeSlack は、偽物の Web API を立て、それを呼ぶ Conn（ワークスペースは T1）を返す。
+// newFakeSlack は、偽物の Web API を立て、それを呼ぶ Conn（ワークスペースは T1。chat.appendStream の間は空けない）を返す。
 func newFakeSlack(t *testing.T, replies map[string]string) (*fakeSlack, *Conn) {
 	t.Helper()
 	f := &fakeSlack{replies: replies}
@@ -60,7 +63,7 @@ func newFakeSlack(t *testing.T, replies map[string]string) (*fakeSlack, *Conn) {
 		_, _ = io.WriteString(w, res)
 	}))
 	t.Cleanup(srv.Close)
-	return f, &Conn{api: slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/")), teamID: "T1"}
+	return f, &Conn{api: slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/")), teamID: "T1", appends: rate.NewLimiter(rate.Inf, 1)}
 }
 
 // methods は、届いた要求の method を、届いた順に返す。
@@ -257,6 +260,37 @@ func TestStream(t *testing.T) {
 
 		if err := s.Finish(t.Context(), nil, "答えです"); err != nil {
 			t.Errorf("err = %v, want nil", err)
+		}
+	})
+
+	t.Run("chat.appendStream は、ほかの回答のメッセージと合わせて間を空けて呼び、期限までに呼べなければ、呼ばずにエラーを返す", func(t *testing.T) {
+		f, c := newFakeSlack(t, nil)
+		c.appends = rate.NewLimiter(rate.Every(time.Hour), 1) // 1回呼んだら、次は1時間後まで呼べない
+		s1, err := c.StartStream(t.Context(), "D1", "1.0", "UOWNER", running)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := c.StartStream(t.Context(), "D2", "2.0", "UOWNER", running)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.forget()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		if err := s1.Update(ctx, running); err != nil {
+			t.Fatal(err)
+		}
+		if err := s2.Update(ctx, running); err == nil {
+			t.Error("別のメッセージの Update: err = nil, want an error（間を空けるのを1分の期限までに待てない）")
+		}
+		if err := s1.Finish(ctx, nil, "答えです"); err == nil {
+			t.Error("Finish: err = nil, want an error（呼び出し側がふつうに投稿する）")
+		}
+
+		// Finish は、文を足せなくてもメッセージを確定する（chat.stopStream は間を空けなくてよい）
+		if diff := cmp.Diff([]string{"chat.appendStream", "chat.stopStream"}, f.methods()); diff != "" {
+			t.Errorf("呼んだ method (-want +got):\n%s", diff)
 		}
 	})
 }

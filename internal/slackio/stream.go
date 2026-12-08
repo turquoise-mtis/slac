@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/slack-go/slack"
+	"golang.org/x/time/rate"
 
 	"github.com/turquoise-mtis/slac/internal/bot"
 )
@@ -13,6 +14,7 @@ import (
 // stream は、chat.startStream で始めた回答のメッセージ。
 type stream struct {
 	api         *slack.Client
+	appends     *rate.Limiter // Conn の appends（ほかの回答のメッセージと共有する）
 	channel, ts string
 }
 
@@ -27,13 +29,12 @@ func (c *Conn) StartStream(ctx context.Context, channel, threadTS, recipient str
 	if err != nil {
 		return nil, err
 	}
-	return &stream{api: c.api, channel: channel, ts: ts}, nil
+	return &stream{api: c.api, appends: c.appends, channel: channel, ts: ts}, nil
 }
 
 // Update は、chat.appendStream で、タスクを足すか、タスクの状態を変える。
 func (s *stream) Update(ctx context.Context, tasks []bot.Task) error {
-	_, _, err := s.api.AppendStreamContext(ctx, s.channel, s.ts, slack.MsgOptionChunks(taskChunks(tasks)...))
-	return err
+	return s.appendChunks(ctx, taskChunks(tasks)...)
 }
 
 // Finish は、chat.appendStream で tasks を反映してから回答の文を足し、chat.stopStream でメッセージを確定する。
@@ -41,17 +42,27 @@ func (s *stream) Update(ctx context.Context, tasks []bot.Task) error {
 // 文を足せなかったら、メッセージを確定してからエラーを返す（回答は呼び出し側がふつうに投稿する。書きかけのまま10分残さない）。
 func (s *stream) Finish(ctx context.Context, tasks []bot.Task, text string) error {
 	if len(tasks) > 0 {
-		if _, _, err := s.api.AppendStreamContext(ctx, s.channel, s.ts, slack.MsgOptionChunks(taskChunks(tasks)...)); err != nil {
+		if err := s.appendChunks(ctx, taskChunks(tasks)...); err != nil {
 			s.stop(ctx)
 			return err
 		}
 	}
-	if _, _, err := s.api.AppendStreamContext(ctx, s.channel, s.ts, slack.MsgOptionChunks(slack.NewMarkdownTextChunk(truncate(text, maxTextRunes)))); err != nil {
+	if err := s.appendChunks(ctx, slack.NewMarkdownTextChunk(truncate(text, maxTextRunes))); err != nil {
 		s.stop(ctx)
 		return err
 	}
 	s.stop(ctx)
 	return nil
+}
+
+// appendChunks は、ほかの回答のメッセージと合わせて appendInterval の間を空けてから、chat.appendStream で chunks を書き足す。
+// 間を空けるのを待つ間に ctx が切れたら（期限までに呼べないと分かったときも）、呼ばずにエラーを返す。
+func (s *stream) appendChunks(ctx context.Context, chunks ...slack.StreamChunk) error {
+	if err := s.appends.Wait(ctx); err != nil {
+		return err
+	}
+	_, _, err := s.api.AppendStreamContext(ctx, s.channel, s.ts, slack.MsgOptionChunks(chunks...))
+	return err
 }
 
 // stop は、chat.stopStream でメッセージを確定する。失敗はログに残すだけにする（Slack が10分で確定する）。

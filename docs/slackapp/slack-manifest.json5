@@ -3,8 +3,8 @@
 // Basic Information の App-Level Tokens で作る。
 {
   "display_information": {
-    "name": "slac",
-    "description": "手元の claude -p に質問を渡し、回答をスレッドに返す1人用の Bot"
+    "name": "Slac",
+    "description": "ローカルPCの claude -p に質問を渡し、回答をスレッドに返す1人用の Bot"
   },
   "features": {
     "app_home": {

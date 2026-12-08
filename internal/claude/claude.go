@@ -20,7 +20,7 @@ import (
 
 // Options は、claude -p の動かし方。
 type Options struct {
-	Timeout         time.Duration // 1回の上限。固まった claude が、呼び出し側のロックを握り続けないため
+	Timeout         time.Duration // 1回の上限。固まった claude が、そのスレッドの次の質問と、同時に動かす枠を塞ぎ続けないため
 	Args            []string      // claude に足す引数。slac が付ける引数の後ろに付ける
 	DisallowedTools []string      // Slack の送るツールに足して拒否するツール
 }
@@ -113,7 +113,7 @@ func (c *Client) run(ctx context.Context, q bot.Question) (string, error) {
 	// SIGINT なら claude が子を片付けてから終わる（止めるまでの会話は記録に残る）。止まらなければ WaitDelay の後に Go が SIGKILL を送る。
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.Stdin = strings.NewReader(q.Text) // argv に入れると「-」で始まる質問がフラグに読まれる
-	// claude が起動したプロセスがパイプを握ったままだと、claude を止めても Wait が戻らず、ロックが外れない。
+	// claude が起動したプロセスがパイプを握ったままだと、claude を止めても Wait が戻らず、そのスレッドの次の質問が始まらない（slac を止めるときも終われない）。
 	// WaitDelay が効くように、stdout は *os.File でなく io.Pipe で受ける（Wait が、期限を過ぎたパイプを閉じてくれる）。
 	cmd.WaitDelay = 10 * time.Second
 	pr, pw := io.Pipe()

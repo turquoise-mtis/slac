@@ -1,4 +1,4 @@
-// Package bot は、slac の中核。DM かメンション1件を受け、捨てるかを決め、claude に聞いてスレッドに答える。
+// Package bot は、slac の中核。DM かメンションを受け、捨てるかを決め、スレッドごとに届いた順に claude に聞いてスレッドに答える。
 // Slack も claude の起動の仕方も知らず、外とは Poster と Asker を通してだけやり取りする。
 package bot
 
@@ -17,9 +17,10 @@ import (
 
 // Message は、DM かメンション1件のうち、答えるのに使う部分。
 type Message struct {
-	Channel, TS, User, Text string
-	ThreadTS                string // スレッドの中の投稿なら、スレッドの最初の投稿の ts
-	Edited                  bool   // 編集された投稿か（編集された投稿には、もう一度は答えない）
+	Channel, User, Text string
+	TS                  string // この投稿の ts（Slack が投稿に付ける ID。時刻の形をしていて、チャンネルの中で投稿を見分ける）
+	ThreadTS            string // スレッドの中の投稿なら、スレッドの最初の投稿の ts。スレッドの外なら空
+	Edited              bool   // 編集された投稿か（編集された投稿には、もう一度は答えない）
 }
 
 // テストで使う Poster、Stream、Asker の偽物（mock_test.go）を作る。インターフェースを変えたら make generate で作り直す。
@@ -64,6 +65,17 @@ type Config struct {
 	BotID    string        // Bot 自身のユーザー ID（メンションを消すのに使う）
 	Timeout  time.Duration // Asker の上限。時間切れの文に出す
 	Reaction string        // 受け付けた投稿に付けるリアクションの絵文字の名前（SLAC_REACTION）
+	// MaxConcurrency は、全体で同時に動かす claude の数の上限（SLAC_MAX_CONCURRENCY）。1 未満なら1にする。
+	MaxConcurrency int
+}
+
+// job は、受け付けた質問1つ。
+type job struct {
+	ctx      context.Context // Handle に渡った ctx。切れたら claude を止め、まだ始めていなければ始めない
+	m        Message
+	question string // メンションを消した本文
+	// answered には、答え終わったら true を、止めるときに始めずに捨てたら false を、1回だけ送る。
+	answered chan bool
 }
 
 // Bot は、受け取った投稿に答える。状態はここに集める。
@@ -72,14 +84,104 @@ type Bot struct {
 	poster Poster
 	asker  Asker
 
-	// mu は、claude を全体で1本ずつ動かす。同じ会話を同時に続けると記録が混ざるため。
-	// スレッドごとにしないのは、1人用で同時に聞くことが少なく、ロック1つのほうが単純だから。
+	// slots は、claude を動かしている数だけ埋まる。容量が、全体で同時に動かす数の上限。
+	slots chan struct{}
+
+	// mu は、queues を守る。Handle（受け取る goroutine）と、スレッドごとの worker が触るため。
 	mu sync.Mutex
+	// queues は、スレッド（channel/thread）ごとの、まだ始めていない質問の列。worker が動いているスレッドだけが入る。
+	// 同じスレッドの質問は、その worker が1つずつ、届いた順に答える。
+	// 同じ会話を2本の claude で同時に続けると、後の claude は前の会話を見つけられないか、同じ記録に混ざって書くため。
+	queues map[string][]*job
+
+	wg sync.WaitGroup // worker と、リアクションを扱う goroutine。Wait で待つ
 }
 
 // New は、cfg で動き、poster に書き、asker に聞く Bot を返す。
 func New(cfg Config, poster Poster, asker Asker) *Bot {
-	return &Bot{cfg: cfg, poster: poster, asker: asker}
+	return &Bot{
+		cfg: cfg, poster: poster, asker: asker,
+		slots:  make(chan struct{}, max(cfg.MaxConcurrency, 1)),
+		queues: map[string][]*job{},
+	}
+}
+
+// Handle は、m をそのスレッドの列に積んで、すぐ戻る。答えない投稿なら何もしない。
+// 受け取った順に呼ぶ（同じスレッドの質問は、積んだ順に答える）。
+// ctx が切れたら、動いている claude を止めて、止めたことをスレッドに書く。まだ始めていない質問は始めない。
+func (b *Bot) Handle(ctx context.Context, m Message) {
+	question := stripMention(m.Text, b.cfg.BotID)
+	if ignored(m, b.cfg.Owner, question) {
+		return
+	}
+
+	j := &job{ctx: ctx, m: m, question: question, answered: make(chan bool, 1)}
+	b.wg.Go(func() { b.mark(j) })
+	b.enqueue(j)
+}
+
+// Wait は、受け付けた質問をすべて片付けるまで待つ。止めるときに、Handle に渡した ctx を切ってから呼ぶ
+// （切らずに呼ぶと、列が空になるまで答え続ける）。Handle を呼び終えてから呼ぶ。
+func (b *Bot) Wait() {
+	b.wg.Wait()
+}
+
+// mark は、受け付けた印のリアクションを付け、答え終わったら外す。止めるときに始めなかった質問には、答えていない印として残す。
+// Slack に書くのも answered を待つ間も Handle を待たせないよう、別の goroutine で動く。
+func (b *Bot) mark(j *job) {
+	ctx := context.WithoutCancel(j.ctx) // 止めた後も、答えた質問のリアクションを外せるように
+	if err := b.poster.React(ctx, j.m.Channel, j.m.TS, b.cfg.Reaction); err != nil {
+		slog.Warn("リアクションを付けられませんでした", "channel", j.m.Channel, "ts", j.m.TS, "reaction", b.cfg.Reaction, "err", err)
+		return
+	}
+	// 答え終わったら外す。連続で質問した時に残ったリアクションが「答えていない」の印になる。
+	if <-j.answered {
+		b.unreact(ctx, j.m.Channel, j.m.TS)
+	}
+}
+
+// unreact は、受け付けたときに付けたリアクションを外す。失敗しても回答は出せているので、ログだけ出す。
+func (b *Bot) unreact(ctx context.Context, channel, ts string) {
+	if err := b.poster.Unreact(ctx, channel, ts, b.cfg.Reaction); err != nil {
+		slog.Warn("リアクションを外せませんでした", "channel", channel, "ts", ts, "reaction", b.cfg.Reaction, "err", err)
+	}
+}
+
+// enqueue は、j をそのスレッドの列に積む。そのスレッドの worker が動いていなければ始める。
+func (b *Bot) enqueue(j *job) {
+	key := j.m.Channel + "/" + threadOf(j.m)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	q, working := b.queues[key]
+	b.queues[key] = append(q, j)
+	if !working {
+		b.wg.Go(func() { b.work(key) })
+	}
+}
+
+// work は、key のスレッドの worker。列から質問を1つずつ取り出して答え、列が空になったら終わる。
+func (b *Bot) work(key string) {
+	for {
+		j, ok := b.next(key)
+		if !ok {
+			return
+		}
+		j.answered <- b.answer(j)
+	}
+}
+
+// next は、key のスレッドの列から次の質問を取り出す。列が空なら、列を消して（worker が終わる印）false を返す。
+// 消すのと積むのを同じロックの中で行うので、積んだ質問を、終わりかけの worker が取りこぼすことはない。
+func (b *Bot) next(key string) (*job, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	q := b.queues[key]
+	if len(q) == 0 {
+		delete(b.queues, key)
+		return nil, false
+	}
+	b.queues[key] = q[1:]
+	return q[0], true
 }
 
 const (
@@ -88,30 +190,24 @@ const (
 	// workingStatus は、claude が動いている間にスレッドに出す印の文。
 	// 2026-12 の Slack はこの文を出さず「<App 名> is working」と出す。文を出すようになっても見え方が変わらないよう、英語にしておく。
 	workingStatus = "is working…"
+	// stoppedText は、答えている途中で slac を止めたときに、回答の代わりに返す文。
+	stoppedText = "Error: stopped because slac was shut down. Reply in this thread to continue."
 )
 
-// Handle は、m を claude に聞き、回答をスレッドに投稿する。答えない投稿なら何もしない。
-// claude が終わるまで戻らないので、受け取る側は goroutine で呼ぶ。
-func (b *Bot) Handle(ctx context.Context, m Message) {
-	question := stripMention(m.Text, b.cfg.BotID)
-	if ignored(m, b.cfg.Owner, question) {
-		return
+// answer は、j を claude に聞き、回答をスレッドに投稿する。止めるときで、始めなかったら false を返す。
+func (b *Bot) answer(j *job) bool {
+	if !b.acquire(j.ctx) {
+		return false
 	}
+	defer func() { <-b.slots }()
 
-	if err := b.poster.React(ctx, m.Channel, m.TS, b.cfg.Reaction); err != nil {
-		slog.Warn("リアクションを付けられませんでした", "channel", m.Channel, "ts", m.TS, "reaction", b.cfg.Reaction, "err", err)
-	} else {
-		// 答え終わったら外す。連続で質問した時に残ったリアクションが「答えていない」の印になる。
-		defer b.unreact(ctx, m.Channel, m.TS)
-	}
-
-	// 同じスレッドの2通目を1通目と同時に動かすと、2通目は1通目の会話を見つけられないか、同じ記録に混ざって書くので、ロックの中で聞く。
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
+	m := j.m
 	thread := threadOf(m)
 	resume := m.ThreadTS != ""
 	sessionID := sessionIDOf(m.Channel, thread)
+	// Slack には、止めるときにも切れない ctx で書く。止めた後に、止めたことを書いて回答のメッセージを確定するため。
+	// 止まらない書き込みは、slackio の HTTP の期限が止める。
+	ctx := context.WithoutCancel(j.ctx)
 
 	// 作業中の印は、Bot がスレッドに投稿すると消える。投稿できなかったときに残らないよう、終わったら消す。
 	b.setStatus(ctx, m.Channel, thread, workingStatus)
@@ -121,15 +217,18 @@ func (b *Bot) Handle(ctx context.Context, m Message) {
 	p := newProgress(ctx, b.poster, m.Channel, thread, b.cfg.Owner)
 	slog.Info("claude に聞きます", "channel", m.Channel, "thread_ts", thread, "session_id", sessionID, "resume", resume)
 
-	reply, err := b.asker.Ask(ctx, Question{
-		Text: question, SessionID: sessionID, Resume: resume,
+	reply, err := b.asker.Ask(j.ctx, Question{
+		Text: j.question, SessionID: sessionID, Resume: resume,
 		SystemPrompt: promptFor(m.Channel, thread), OnTool: p.onTool,
 	})
 	if err != nil {
 		slog.Warn("claude が失敗しました", "channel", m.Channel, "thread_ts", thread, "session_id", sessionID, "err", err)
-		if errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case j.ctx.Err() != nil:
+			reply = stoppedText
+		case errors.Is(err, context.DeadlineExceeded):
 			reply = "Error: stopped because it did not finish within " + durationText(b.cfg.Timeout)
-		} else {
+		default:
 			reply = "Error: " + shorten(err.Error(), maxErrorRunes)
 		}
 	}
@@ -139,18 +238,26 @@ func (b *Bot) Handle(ctx context.Context, m Message) {
 		// ツールを使わなかったときと、回答のメッセージに書けなかったときだけ、ふつうに投稿する。
 		b.post(ctx, m.Channel, thread, reply)
 	}
+	return true
 }
 
-// unreact は、受け付けたときに付けたリアクションを外す。失敗しても回答は出せているので、ログだけ出す。
-func (b *Bot) unreact(ctx context.Context, channel, ts string) {
-	if err := b.poster.Unreact(ctx, channel, ts, b.cfg.Reaction); err != nil && ctx.Err() == nil {
-		slog.Warn("リアクションを外せませんでした", "channel", channel, "ts", ts, "reaction", b.cfg.Reaction, "err", err)
+// acquire は、claude を動かす枠が空くまで待って、1つ取る。待つ間に ctx が切れたら、取らずに false を返す（止めるので始めない）。
+func (b *Bot) acquire(ctx context.Context) bool {
+	select {
+	case b.slots <- struct{}{}:
+	case <-ctx.Done():
+		return false
 	}
+	if ctx.Err() != nil { // 枠が空いたのと切れたのが同時なら、select はどちらを選ぶか決まらないので、ここで見直す
+		<-b.slots
+		return false
+	}
+	return true
 }
 
 // setStatus は、スレッドの作業中の印を status にする。失敗しても回答は出せるので、ログだけ出す。
 func (b *Bot) setStatus(ctx context.Context, channel, thread, status string) {
-	if err := b.poster.SetStatus(ctx, channel, thread, status); err != nil && ctx.Err() == nil {
+	if err := b.poster.SetStatus(ctx, channel, thread, status); err != nil {
 		slog.Warn("作業中の印を変えられませんでした", "channel", channel, "thread_ts", thread, "status", status, "err", err)
 	}
 }
