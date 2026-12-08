@@ -16,7 +16,7 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	// ctx が切れたらすぐシグナルの扱いを既定に戻す。Slack の接続を閉じるのが固まっても、2回目の Ctrl+C で終われる。
+	// ctx が切れたらすぐシグナルの扱いを既定に戻す。Slack の接続を閉じるのや、答えている途中の質問の片付けが固まっても、2回目の Ctrl+C で終われる。
 	context.AfterFunc(ctx, stop)
 
 	cfg, err := config.Load(ctx)
@@ -53,8 +53,10 @@ func main() {
 		exit("SLAC_CLAUDE_ARGS を確かめてください", "err", err)
 	}
 
-	b := bot.New(bot.Config{Owner: cfg.OwnerID, BotID: botID, Timeout: cfg.Claude.Timeout, Reaction: cfg.Reaction}, conn, asker)
-	slog.Info("起動しました", "bot_user_id", botID, "owner_id", cfg.OwnerID, "reaction", cfg.Reaction,
+	b := bot.New(bot.Config{
+		Owner: cfg.OwnerID, BotID: botID, Timeout: cfg.Claude.Timeout, Reaction: cfg.Reaction, MaxConcurrency: cfg.MaxConcurrency,
+	}, conn, asker)
+	slog.Info("起動しました", "bot_user_id", botID, "owner_id", cfg.OwnerID, "reaction", cfg.Reaction, "max_concurrency", cfg.MaxConcurrency,
 		"claude_timeout", cfg.Claude.Timeout, "claude_args", cfg.Claude.Args, "disallowed_tools", cfg.Claude.DisallowedTools)
 
 	err = conn.Run(ctx, b.Handle)
@@ -62,6 +64,10 @@ func main() {
 		// Run が自分から戻るのは、トークンが無効など、張り直しても無駄なときだけ。
 		exit("Slack に接続できませんでした。SLACK_APP_TOKEN を確かめてください", "err", err)
 	}
+	// ctx が切れたので、動いている claude には SIGINT が届いている。claude が終わり、止めたことをスレッドに書き終えるまで待つ。
+	// 待たずに終わると、書きかけの回答のメッセージが残り、launchd が片付けの途中の claude を止めてしまう。
+	slog.Info("止めています。答えている途中の質問を片付けます（もう一度 Ctrl+C を押すと、待たずに終わります）")
+	b.Wait()
 	slog.Info("止めました")
 }
 

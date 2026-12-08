@@ -8,27 +8,38 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"path"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
+	"golang.org/x/time/rate"
 
 	"github.com/turquoise-mtis/slac/internal/bot"
 )
 
 // Conn は、Slack とのつながり。
 type Conn struct {
-	api    *slack.Client
-	sm     *socketmode.Client
-	teamID string // AuthTest が auth.test で取る。チャンネルでストリーミングするときに要る
+	api     *slack.Client
+	sm      *socketmode.Client
+	teamID  string        // AuthTest が auth.test で取る。チャンネルでストリーミングするときに要る
+	appends *rate.Limiter // chat.appendStream を呼ぶ間を、すべての回答のメッセージを合わせて空ける
 }
+
+// appendInterval は、chat.appendStream を呼ぶ間隔。上限（Tier 4。アプリとワークスペースごとに1分に100回ほど）は、
+// 同時に動く回答のメッセージの書き足しを合わせて数えるので、Conn 全体でこの間隔を空ける（1分に86回ほど）。
+const appendInterval = 700 * time.Millisecond
 
 // New は、appToken（xapp-）で Socket Mode につなぎ、botToken（xoxb-）で Web API を呼ぶ Conn を返す。
 func New(appToken, botToken string) *Conn {
-	// slack-go の既定の http.Client には期限がない。投稿が止まると Bot の全体のロックが外れないので、期限を付ける。
-	api := slack.New(botToken, slack.OptionAppLevelToken(appToken), slack.OptionHTTPClient(&http.Client{Timeout: 30 * time.Second}))
-	return &Conn{api: api, sm: socketmode.New(api)}
+	// slack-go の既定の http.Client には期限がない。投稿が止まると、そのスレッドの次の質問が始まらず、止めるときにも終われないので、期限を付ける。
+	// 期限は、429 で待って送り直す分も含めた、1回の呼び出し全体にかかる。
+	client := &http.Client{Timeout: 30 * time.Second, Transport: retryTransport{base: http.DefaultTransport}}
+	api := slack.New(botToken, slack.OptionAppLevelToken(appToken), slack.OptionHTTPClient(client))
+	return &Conn{api: api, sm: socketmode.New(api), appends: rate.NewLimiter(rate.Every(appendInterval), 1)}
 }
 
 // AuthTest は、Slack の auth.test を呼び、Bot 自身のユーザー ID を返す。トークンの誤りもここで分かる。
@@ -42,11 +53,18 @@ func (c *Conn) AuthTest(ctx context.Context) (botUserID string, err error) {
 	return auth.UserID, nil
 }
 
-// Run は、Socket Mode でつなぎ、届いた DM とメンションを1件ずつ goroutine で handle に渡す。
+// Run は、Socket Mode でつなぎ、届いた DM とメンションを、届いた順に1件ずつ handle に渡す。
+// handle が戻るまで次のイベントを読まないので、handle は待たずに戻ること。
 // 切れても自分で張り直し、ctx が切れるか、トークンが無効などでやり直しても無駄なときだけ戻る（nil は返さない）。
+// 戻った後は handle を呼ばない（呼び出し側が、受け付けた質問の片付けを待てるように）。
 func (c *Conn) Run(ctx context.Context, handle func(context.Context, bot.Message)) error {
-	go c.receive(ctx, handle)
-	return c.sm.RunContext(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { c.receive(ctx, handle) })
+	err := c.sm.RunContext(ctx)
+	cancel() // RunContext が自分から戻ったときも、receive を止める
+	wg.Wait()
+	return err
 }
 
 // receive は、ctx が切れるまで Socket Mode のイベントを読み、DM とメンションを1件ずつ handle に渡す。
@@ -75,10 +93,47 @@ func (c *Conn) receive(ctx context.Context, handle func(context.Context, bot.Mes
 			m, ok := toMessage(ev.InnerEvent.Data)
 			if key := m.Channel + "/" + m.TS; ok && !seen[key] {
 				seen[key] = true
-				go handle(ctx, m)
+				handle(ctx, m) // goroutine にしない。同じスレッドの質問を、送った順に答えるため
 			}
 		}
 	}
+}
+
+// retryTransport は、Slack が 429（Too Many Requests）を返したら、Retry-After の秒数だけ待って、同じ要求を1回だけ送り直す。
+// 429 は Slack が受け付けずに断ったものなので、投稿を送り直しても2つにはならない。
+// 待つと要求の期限（http.Client の Timeout）を過ぎるとき、送り直しても 429 のときは、429 をそのまま返す（slack-go が RateLimitedError にする）。
+type retryTransport struct {
+	base http.RoundTripper
+}
+
+// RoundTrip は、req を送り、429 なら待って1回だけ送り直す。
+func (t retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := t.base.RoundTrip(req)
+	if err != nil || res.StatusCode != http.StatusTooManyRequests || req.GetBody == nil {
+		return res, err
+	}
+	// 待つ秒数が分からないとき、待つと期限を過ぎるときは、送り直さない
+	sec, convErr := strconv.Atoi(res.Header.Get("Retry-After"))
+	wait := time.Duration(sec) * time.Second
+	deadline, hasDeadline := req.Context().Deadline()
+	if convErr != nil || (hasDeadline && time.Until(deadline) < wait) {
+		return res, nil
+	}
+	body, bodyErr := req.GetBody()
+	if bodyErr != nil {
+		return res, nil // 同じ本文を作り直せないので、送り直さない
+	}
+	_ = res.Body.Close()
+
+	slog.Warn("Slack に呼びすぎと言われたので、待ってから送り直します", "api", path.Base(req.URL.Path), "retry_after", wait)
+	select {
+	case <-time.After(wait):
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+	again := req.Clone(req.Context())
+	again.Body = body
+	return t.base.RoundTrip(again)
 }
 
 // IsRejected は、err が Slack に断られた失敗（トークンの誤りなど）かを返す。ネットワークの失敗なら false。

@@ -64,7 +64,8 @@ func (p *progress) onTool(ev ToolEvent) {
 	}
 }
 
-// flushInterval は、途中経過を Slack に書き足す間隔。chat.appendStream の回数の上限（1分に100回）に収める。
+// flushInterval は、1つの回答の途中経過を指定時間でまとめてから Slack に渡すための値。
+// chat.appendStream の回数の上限は、同時に動く回答を合わせて数えるので、slackio が全体で間を空けて守る。
 const flushInterval = 2 * time.Second
 
 // loop は、起こされるたびに変わったタスクを Slack に書き、次に書くまで flushInterval 待つ。finish に止められたら、すぐ終わる。

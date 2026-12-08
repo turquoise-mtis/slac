@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- slac を launchd で常駐させる LaunchAgent。make launchd-install が、名前とパスを埋めて ~/Library/LaunchAgents に置く。 -->
 <!-- KeepAlive は、終了コードが0以外のとき（ネットワークの失敗など）だけ起動し直す。設定の誤りでは slac が0で終わる。 -->
+<!-- ExitTimeOut は、止めるとき（SIGTERM）から SIGKILL までの秒数。slac は、動いている claude を止め（SIGINT から最大10秒）、 -->
+<!-- 止めたことをスレッドに書いてから終わる（書き足しは全体で0.7秒に1回なので、同時に10個なら15秒ほど）。その間に SIGKILL されないよう長めにする。 -->
+<!-- 既定の長さは決まっていない（system-defined）。 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -9,6 +12,7 @@
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>60</integer>
+  <key>ExitTimeOut</key><integer>60</integer>
   <key>StandardOutPath</key><string>__LOG__</string>
   <key>StandardErrorPath</key><string>__LOG__</string>
 </dict>

@@ -30,20 +30,30 @@ type Poster interface{ ... }
 type Asker interface{ ... }
 type Question struct{ ... }
 type Config struct{ ... }
+type job struct{ ... }
 
 type Bot struct{ ... }          // 2. メソッドを持つ型 → New → メソッド
 func New(...) *Bot { ... }
+func (b *Bot) Handle(...) { ... }
+func (b *Bot) Wait() { ... }
+func (b *Bot) mark(...) { ... }
+func (b *Bot) unreact(...) { ... }
+func (b *Bot) enqueue(...) { ... }
+func (b *Bot) work(...) { ... }
+func (b *Bot) next(...) (*job, bool) { ... }
 
-const (                         // Handle だけが使う定数は、Handle の直前
+const (                         // answer だけが使う定数は、answer の直前
 	maxErrorRunes = 500
 	workingStatus = "is working…"
+	stoppedText   = "Error: stopped because slac was shut down. ..."
 )
 
-func (b *Bot) Handle(...) { ... }
+func (b *Bot) answer(...) bool { ... }
+func (b *Bot) acquire(...) bool { ... }
 func (b *Bot) setStatus(...) { ... }
 func (b *Bot) post(...) { ... }
 
-func stripMention(...) string { ... } // 3. 小さな関数。Handle が呼ぶ順に並べる
+func stripMention(...) string { ... } // 3. 小さな関数。Handle と answer が呼ぶ順に並べる
 func ignored(...) bool { ... }
 func threadOf(...) string { ... }
 var sessionNamespace = ...            // 1つの関数だけが使う変数は、その関数の直前

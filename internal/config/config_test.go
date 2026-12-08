@@ -28,14 +28,14 @@ func env(extra map[string]*string) envconfig.Lookuper {
 }
 
 func TestLoad(t *testing.T) {
-	t.Run("必須の3つだけなら、リアクションと claude の設定は既定の値になる", func(t *testing.T) {
+	t.Run("必須の3つだけなら、リアクション、同時に動かす数、claude の設定は既定の値になる", func(t *testing.T) {
 		cfg, err := load(t.Context(), env(nil))
 
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := Config{
-			SlackAppToken: "xapp-1", SlackBotToken: "xoxb-1", OwnerID: "U1", Reaction: "eyes",
+			SlackAppToken: "xapp-1", SlackBotToken: "xoxb-1", OwnerID: "U1", Reaction: "eyes", MaxConcurrency: 10,
 			Claude: Claude{Timeout: 10 * time.Minute},
 		}
 		if diff := cmp.Diff(want, cfg); diff != "" {
@@ -75,6 +75,24 @@ func TestLoad(t *testing.T) {
 
 			if err != nil || cfg.Reaction != "eyes" {
 				t.Errorf("SLAC_REACTION=%q: (%q, %v), want eyes", v, cfg.Reaction, err)
+			}
+		}
+	})
+
+	t.Run("SLAC_MAX_CONCURRENCY で、同時に動かす claude の数を変えられる", func(t *testing.T) {
+		cfg, err := load(t.Context(), env(map[string]*string{"SLAC_MAX_CONCURRENCY": new("1")}))
+
+		if err != nil || cfg.MaxConcurrency != 1 {
+			t.Errorf("SLAC_MAX_CONCURRENCY=1: (%d, %v), want 1", cfg.MaxConcurrency, err)
+		}
+	})
+
+	t.Run("SLAC_MAX_CONCURRENCY が0以下なら、エラーにする", func(t *testing.T) {
+		for _, v := range []string{"0", "-1"} {
+			_, err := load(t.Context(), env(map[string]*string{"SLAC_MAX_CONCURRENCY": new(v)}))
+
+			if err == nil || err.Error() != "SLAC_MAX_CONCURRENCY must be positive" {
+				t.Errorf("SLAC_MAX_CONCURRENCY=%s: err = %v, want SLAC_MAX_CONCURRENCY must be positive", v, err)
 			}
 		}
 	})
