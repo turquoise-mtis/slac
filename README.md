@@ -8,7 +8,10 @@
 Slack の DM かメンションで質問すると、手元の claude -p（Claude Code を対話なしで1回動かすモード）が答え、回答をスレッドに返す1人用の Bot です。PC から Slack へつなぐので、公開の URL は要りません。
 
 - 答えるのは、SLACK_OWNER_ID に書いた1人（オーナー）の質問だけです。自分のサブスクで、他人の質問に答えさせないでください。
-- claude は Bot を起動したディレクトリで、ふだんのターミナルで Claude Code を起動したときと同じ設定（権限のモード、allow・deny、サンドボックス、MCP）で動きます。
+- claude は Bot を起動したディレクトリで、ふだんのターミナルの Claude Code と同じ設定に、slac の設定（[internal/claude/settings.json](internal/claude/settings.json)）を --settings で足して動きます。
+  - slac の設定は、bypass で動かさない、deny（秘密のファイル、危ないコマンド、Slack の送るツール）、サンドボックスをオンにする、の3つです。
+  - それ以外（allow、サンドボックスの allowedDomains・allowRead・allowWrite、MCP など）は、ふだんの設定がそのまま効きます。
+  - 権限のモードは auto を想定しています。~/.claude/settings.json の permissions.defaultMode を auto にするか、SLAC_CLAUDE_ARGS に --permission-mode,auto を書いてください（claude -p は、モードを決めていないと Manual で始まります）。
 - 何を読み書き・実行できるかは、その設定に任せていて、slac 自身では止めません。ホームの .ssh や .env など、読ませたくない場所は permissions.deny に Read(~/.ssh/**) のように、Bash からも読ませないなら sandbox.filesystem.denyRead にも書いておいてください。
 - ~/.claude の設定と、起動したディレクトリの CLAUDE.md や .claude/settings.json（フック、env、apiKeyHelper）はそのまま効き、フックのコマンドは信頼の確認なしに走ります（claude -p は信頼の確認を出しません）。
 - そのため、自分で書いたリポジトリなど、信頼できる所でだけ起動してください。使う前に [Limitations](#limitations) も読んでください。
